@@ -546,7 +546,7 @@ class ScheduleStore:
         except (TypeError, ValueError):
             return ""
         word = payload.get("command") or payload.get("instruction") or ""
-        return _slug(word)
+        return _slug(word) if isinstance(word, str) else ""
 
     def _render_row(self, row: Schedule) -> str:
         """Render a fresh file from a Schedule (create path)."""
