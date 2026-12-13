@@ -721,8 +721,24 @@ class TestAC39Concurrency:
         # create, so compare against the writer's own id list.
         created = outs[0].split(" ", 1)[1].split(",")
         assert len(created) == 15
-        cancelled = set(created[:5])
-        assert {s.id for s in valid} == set(created[5:]) - cancelled
+        # spc-1172 (FR43): the writer's creates derive stems from its
+        # label, so the first create's stem is recycled by the
+        # (i % 3 == 0) cancels — one surviving stem stands for two
+        # writer ids (the second create is already suffixed).  The
+        # expected survivors are the cancelled stems minus the stems a
+        # LATER create re-fills (a re-create is a full create that wins
+        # its stem under the lock after the recycle).  cancelled[i] is
+        # created[i // 3]: i=0 cancels "t" (re-filled at i=2), i=3
+        # cancels "t-2" (re-filled at i=6), i=6/9/12 cancel "t-3".."t-5"
+        # (never re-filled).  The row count (10) pins no-lost, no-extra.
+        cancelled = {created[i // 3] for i in (0, 3, 6, 9, 12)}
+        refilled = {
+            stem
+            for stem in cancelled
+            if max(i for i, s in enumerate(created) if s == stem)
+            > min(i for i in range(15) if created[i // 3] == stem)
+        }
+        assert {s.id for s in valid} == set(created) - (cancelled - refilled)
         assert len(valid) == 10
         # Every mutation landed as a complete file: each surviving file
         # re-parses identically through a fresh store.

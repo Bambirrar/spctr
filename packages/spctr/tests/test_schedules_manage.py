@@ -125,10 +125,12 @@ class TestAC29List:
         # 2026-10-21 14:00 UTC == Wed 2026-10-21 07:00 in Phoenix; %Z is
         # the zone's local abbreviation (MST).
         assert out == (
+            # spc-1172 (FR43): the fixture's default label is "test", so
+            # the one create here stems "test", not the old s<N> id.
             # The channel name is not a file key (FR37); the list line
             # falls back to the stored destination string (the resolved
             # ID) until the seam resolves names (spc-996).
-            "s1 Wed 2026-10-21 07:00 MST cron=0 7 * * * "
+            "test Wed 2026-10-21 07:00 MST cron=0 7 * * * "
             "#100 command: echo hello world [ok]"
         )
 
