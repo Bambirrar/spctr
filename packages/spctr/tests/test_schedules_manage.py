@@ -135,16 +135,24 @@ class TestAC29List:
     async def test_sorted_by_next_run(self, tmp_path):
         """Rows appear in next-run order, not ID or creation order.
 
-        Payloads are swapped against ID order, so a row-order check
-        (or any sort key other than next run) fails the test.
+        Payloads and labels are swapped against both ID and creation
+        order (spc-1172: the later row's stem sorts *before* the sooner
+        row's), so a row-order check or any sort key other than next run
+        fails the test.
         """
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         # Created first, due LATER; its summary says "later".
+        # Both carry distinct labels so their FR43 stems are distinct
+        # (AC44: ids are derived stems, not s<N>).
         store.create(_make_schedule(
+            # "zzz-later" sorts AFTER "aaa-sooner", so ID/creation-order
+            # and next-run order genuinely differ.
+            label="zzz later",
             next_run_at=datetime(2026, 10, 23, 14, 0, tzinfo=UTC),
             payload=json.dumps({"command": "later", "cwd": None}),
         ))
         store.create(_make_schedule(
+            label="aaa sooner",
             next_run_at=datetime(2026, 10, 22, 14, 0, tzinfo=UTC),
             payload=json.dumps({"command": "sooner", "cwd": None}),
         ))
@@ -154,9 +162,9 @@ class TestAC29List:
         out = await tool(action="list")
         lines = out.splitlines()
         assert len(lines) == 2
-        assert lines[0].startswith("s2 Thu 2026-10-22 07:00 MST")
+        assert lines[0].startswith("aaa-sooner Thu 2026-10-22 07:00 MST")
         assert "sooner" in lines[0]
-        assert lines[1].startswith("s1 Fri 2026-10-23 07:00 MST")
+        assert lines[1].startswith("zzz-later Fri 2026-10-23 07:00 MST")
         assert "later" in lines[1]
 
     async def test_payload_summary_truncated_to_40(self, tmp_path):
@@ -200,10 +208,10 @@ class TestAC29List:
         FR36: ownership is the store (one directory per agent); rows in
         another agent's store are invisible to this one's list."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule())  # mine, active
+        mine = store.create(_make_schedule(label="mine"))  # mine, active
         other = ScheduleStore(tmp_path / "other-schedules", agent="other")
         other.create(_make_schedule())  # another agent
-        cancelled_id = store.create(_make_schedule())
+        cancelled_id = store.create(_make_schedule(label="zz cancelled one"))
         store.cancel(cancelled_id)  # cancelled
         tool = _make_tool(store)
         _open_origin_scope()
@@ -211,7 +219,7 @@ class TestAC29List:
         out = await tool(action="list")
         lines = out.splitlines()
         assert len(lines) == 1
-        assert lines[0].startswith("s1 ")
+        assert lines[0].startswith("mine ")
         assert "other" not in out
 
 
@@ -242,9 +250,9 @@ class TestAC30NamedChannel:
             action="create", cron="0 7 * * *", type="command",
             command="echo hi", channel="#random",
         )
-        assert "Schedule s1 set" in result
+        assert "Schedule echo-hi set" in result  # spc-1172: stem from the payload's first words
         assert "#random" in result
-        row = store.get("s1")
+        row = store.get("echo-hi")
         assert row.dest_channel_id == "777"
         assert row.dest_channel_name == ""
 
@@ -261,8 +269,8 @@ class TestAC30NamedChannel:
             action="create", cron="0 7 * * *", type="command",
             command="echo hi", channel="random",
         )
-        assert "Schedule s1 set" in result
-        assert store.get("s1").dest_channel_id == "777"
+        assert "Schedule echo-hi set" in result  # spc-1172: stem from the payload's first words
+        assert store.get("echo-hi").dest_channel_id == "777"
 
     async def test_zero_matches_stores_nothing(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
@@ -333,8 +341,8 @@ class TestAC30NamedChannel:
             action="create", cron="0 7 * * *", type="command",
             command="echo hi", channel="discord#general",
         )
-        assert "Schedule s1 set" in result
-        assert store.get("s1").dest_channel_id == "777"
+        assert "Schedule echo-hi set" in result  # spc-1172: stem from the payload's first words
+        assert store.get("echo-hi").dest_channel_id == "777"
 
     async def test_resolver_absent_stores_nothing(self, tmp_path):
         """FR10: a named create with no registered resolver errors and
@@ -381,8 +389,8 @@ class TestAC30NamedChannel:
             action="create", cron="0 7 * * *", type="command",
             command="echo hi",
         )
-        assert "Schedule s1 set" in result
-        row = store.get("s1")
+        assert "Schedule echo-hi set" in result  # spc-1172: stem from the payload's first words
+        row = store.get("echo-hi")
         assert row.dest_channel_id == "100"
         assert row.dest_channel_name == ""
 
@@ -411,7 +419,7 @@ class TestAC31StartupCatchUp:
     async def test_overdue_fires_once_late_and_advances(self, tmp_path, caplog):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         marker = tmp_path / "fired.count"
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             next_run_at=NOW - timedelta(hours=2),  # missed occurrence
             payload=json.dumps(
                 {"command": f"printf x >> {marker}", "cwd": str(tmp_path)}
@@ -429,16 +437,16 @@ class TestAC31StartupCatchUp:
         assert marker.exists() and marker.read_text() == "x"
         # Marked late in the log.
         assert any(
-            "schedule fired late" in rec.getMessage() and "id=s1" in rec.getMessage()
+            "schedule fired late" in rec.getMessage() and f"id={sid}" in rec.getMessage()
             for rec in caplog.records
         )
         assert not any(
-            rec.getMessage() == "schedule fired: agent=test id=s1"
+            rec.getMessage() == f"schedule fired: agent=test id={sid}"
             for rec in caplog.records
         )
         # Advanced past now to the next cron occurrence after NOW
         # (cron "0 7 * * *" in UTC: tomorrow 07:00).
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.next_run_at == datetime(2026, 10, 21, 7, 0, tzinfo=UTC)
         assert row.last_status == "ok"
         assert row.last_run_at == NOW
@@ -450,7 +458,7 @@ class TestAC31StartupCatchUp:
         lifetime) fires exactly once per start."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         marker = tmp_path / "fired.count"
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             cron="* * * * *",
             next_run_at=NOW - timedelta(hours=2),
             payload=json.dumps(
@@ -468,14 +476,14 @@ class TestAC31StartupCatchUp:
         assert marker.read_text() == "x"  # exactly one payload run
         fires = [
             r for r in caplog.records
-            if "schedule fired" in r.getMessage() and "id=s1" in r.getMessage()
+            if "schedule fired" in r.getMessage() and f"id={sid}" in r.getMessage()
         ]
         assert len(fires) == 1
 
     async def test_skip_advances_without_firing(self, tmp_path, caplog):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         marker = tmp_path / "fired.count"
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             on_miss="skip",
             next_run_at=NOW - timedelta(hours=2),
             payload=json.dumps(
@@ -492,11 +500,11 @@ class TestAC31StartupCatchUp:
 
         assert not marker.exists()  # payload never ran
         assert sent == []  # no posts
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.next_run_at > NOW  # advanced past now
         assert row.last_status == "skipped"
         assert any(
-            "skipped" in r.getMessage() and "id=s1" in r.getMessage()
+            "skipped" in r.getMessage() and f"id={sid}" in r.getMessage()
             for r in caplog.records
         )
 
@@ -529,7 +537,7 @@ class TestAC31StartupCatchUp:
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         marker = tmp_path / "fired.count"
         future = datetime(2026, 10, 21, 14, 0, tzinfo=UTC)
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             next_run_at=future,
             payload=json.dumps(
                 {"command": f"printf x >> {marker}", "cwd": str(tmp_path)}
@@ -544,7 +552,7 @@ class TestAC31StartupCatchUp:
 
         assert not marker.exists()
         assert sent == []
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.next_run_at == future
         assert row.last_status is None
         assert row.last_run_at is None
@@ -554,7 +562,7 @@ class TestAC31StartupCatchUp:
         overdue rows (spc-176 scoping, same as the poll)."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         marker = tmp_path / "fired.count"
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             platform="zulip",
             next_run_at=NOW - timedelta(hours=2),
             payload=json.dumps(
@@ -569,7 +577,7 @@ class TestAC31StartupCatchUp:
         await engine.stop()
 
         assert not marker.exists()
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.next_run_at == NOW - timedelta(hours=2)
         assert row.last_status is None
 
@@ -660,8 +668,8 @@ class TestDiscordWiring:
                 action="create", cron="0 7 * * *", type="command",
                 command="echo hi", channel="#random",
             )
-            assert "Schedule s1 set" in result
-            row = store.get("s1")
+            assert "Schedule echo-hi set" in result  # spc-1172: stem from the payload's first words
+            row = store.get("echo-hi")
             assert row.dest_channel_id == "777"
             assert row.dest_channel_name == ""
             adapter.guild_channels.assert_called_once_with(555)

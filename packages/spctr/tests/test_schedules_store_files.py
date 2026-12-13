@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from spctr.schedules import Schedule, ScheduleStore
+from spctr.schedules.store import _ID_STEM_RE
 
 UTC = ZoneInfo("UTC")
 NOW = datetime(2026, 10, 20, 14, 0, 0, tzinfo=UTC)
@@ -128,8 +129,8 @@ class TestAC38RoundTrip:
             next_run_at=datetime(2026, 10, 21, 7, 0, tzinfo=UTC),
             payload=json.dumps({"command": "echo héllo — ünïcode ✓", "cwd": "/tmp"}),
         )
-        store.create(row)
-        parsed = store.get("s1")
+        sid = store.create(row)
+        parsed = store.get(sid)
         assert parsed is not None
         assert (
             parsed.id, parsed.agent, parsed.platform, parsed.requester_id,
@@ -139,7 +140,7 @@ class TestAC38RoundTrip:
             parsed.next_run_at, parsed.last_run_at, parsed.created_at,
             parsed.status, parsed.last_status, parsed.last_error,
         ) == (
-            "s1", row.agent, row.platform, row.requester_id,
+            sid, row.agent, row.platform, row.requester_id,
             row.requester_mention, row.dest_channel_id,
             "", row.label, row.cron,
             row.payload_type, row.payload, row.on_miss,
@@ -147,7 +148,7 @@ class TestAC38RoundTrip:
             row.status, row.last_status, row.last_error,
         )
         # The instruction/label unicode survives on disk, not just in memory.
-        text = (tmp_path / "schedules" / "s1.md").read_text(encoding="utf-8")
+        text = (tmp_path / "schedules" / f"{sid}.md").read_text(encoding="utf-8")
         assert "wördly ✓ 日本語" in text
         assert "héllo — ünïcode ✓" in text
         # The resolved channel ID is the file's ``channel`` key (FR37/FR38);
@@ -170,8 +171,8 @@ class TestAC38RoundTrip:
             next_run_at=datetime(2026, 10, 21, 7, 0, tzinfo=UTC),
             payload=json.dumps({"command": "echo héllo — ünïcode ✓", "cwd": "/tmp"}),
         )
-        store.create(row)
-        path = tmp_path / "schedules" / "s1.md"
+        sid = store.create(row)
+        path = tmp_path / "schedules" / f"{sid}.md"
         original = path.read_text(encoding="utf-8")
         # Inject one unknown key line into the frontmatter block, right
         # after the opening fence.
@@ -181,7 +182,7 @@ class TestAC38RoundTrip:
         )
         assert "zz_extra: keep-me 🎯" in path.read_text(encoding="utf-8")
 
-        parsed = store.get("s1")
+        parsed = store.get(sid)
         assert parsed is not None
         assert (
             parsed.id, parsed.agent, parsed.platform, parsed.requester_id,
@@ -191,7 +192,7 @@ class TestAC38RoundTrip:
             parsed.next_run_at, parsed.last_run_at, parsed.created_at,
             parsed.status, parsed.last_status, parsed.last_error,
         ) == (
-            "s1", row.agent, row.platform, row.requester_id,
+            sid, row.agent, row.platform, row.requester_id,
             row.requester_mention, row.dest_channel_id,
             "", row.label, row.cron,
             row.payload_type, row.payload, row.on_miss,
@@ -215,8 +216,8 @@ class TestAC38RoundTrip:
             payload_type="agent",
             payload=json.dumps({"agent": "miranda", "instruction": body}, ensure_ascii=False),
         )
-        store.create(row)
-        parsed = store.get("s1")
+        sid = store.create(row)
+        parsed = store.get(sid)
         assert parsed is not None
         payload = json.loads(parsed.payload)
         assert payload["instruction"] == body
@@ -296,8 +297,8 @@ class TestAC38RoundTrip:
     def test_render_user_keys_before_runtime_keys(self, tmp_path):
         """AC38-r2: user keys render before runtime keys in the file."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule())
-        text = (tmp_path / "schedules" / "s1.md").read_text(encoding="utf-8")
+        sid = store.create(_make_schedule())
+        text = (tmp_path / "schedules" / f"{sid}.md").read_text(encoding="utf-8")
         last_user = max(text.index(k + ":") for k in ("on_miss", "command", "cron", "type"))
         first_runtime = min(text.index(k + ":") for k in ("next_run_at", "last_run_at", "last_status", "last_error"))
         assert last_user < first_runtime
@@ -551,8 +552,8 @@ class TestFR37KeySemantics:
         requester/created_at extras); no owning agent, no dest_channel_*,
         no payload_agent."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule())
-        text = (tmp_path / "schedules" / "s1.md").read_text(encoding="utf-8")
+        sid = store.create(_make_schedule())
+        text = (tmp_path / "schedules" / f"{sid}.md").read_text(encoding="utf-8")
         keys = [
             line.split(":", 1)[0]
             for line in text.splitlines()
@@ -572,8 +573,8 @@ class TestFR37KeySemantics:
         """FR37/FR38: the resolved channel ID round-trips through the
         ``channel`` key; the in-memory name is empty on reload."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(dest_channel_id="1504678682290159728"))
-        parsed = store.get("s1")
+        sid = store.create(_make_schedule(dest_channel_id="1504678682290159728"))
+        parsed = store.get(sid)
         assert parsed.dest_channel_id == "1504678682290159728"
         assert parsed.dest_channel_name == ""
 
@@ -582,27 +583,27 @@ class TestFR37KeySemantics:
         key (FR37: optional, default the owning agent) and reloads with
         the store's agent as the target."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             payload_type="agent",
             payload=json.dumps({"agent": "miranda", "instruction": "do it"}),
         ))
-        text = (tmp_path / "schedules" / "s1.md").read_text(encoding="utf-8")
+        text = (tmp_path / "schedules" / f"{sid}.md").read_text(encoding="utf-8")
         assert "agent:" not in text
         assert "payload_agent" not in text
-        parsed = store.get("s1")
+        parsed = store.get(sid)
         assert json.loads(parsed.payload)["agent"] == "miranda"
 
     def test_agent_payload_explicit_target_round_trips(self, tmp_path):
         """An agent payload targeting another agent writes ``agent:
         <target>`` (FR37) and reloads with that target."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             payload_type="agent",
             payload=json.dumps({"agent": "ezio", "instruction": "for ezio"}),
         ))
-        text = (tmp_path / "schedules" / "s1.md").read_text(encoding="utf-8")
+        text = (tmp_path / "schedules" / f"{sid}.md").read_text(encoding="utf-8")
         assert "agent: ezio" in text
-        parsed = store.get("s1")
+        parsed = store.get(sid)
         assert json.loads(parsed.payload)["agent"] == "ezio"
         assert parsed.agent == "miranda"  # owner is the store's, FR36
 
@@ -769,9 +770,9 @@ class TestAC39KillBetweenWriteAndReplace:
         base.mkdir()
         store = ScheduleStore(base, agent="miranda")
         row = _make_schedule(next_run_at=NOW - timedelta(seconds=1))
-        store.create(row)
-        original = store.get("s1")
-        original_bytes = (base / "s1.md").read_bytes()
+        sid = store.create(row)
+        original = store.get(sid)
+        original_bytes = (base / f"{sid}.md").read_bytes()
 
         proc = subprocess.Popen(
             [sys.executable, "-c", KILL_HELPER, str(base)],
@@ -785,15 +786,21 @@ class TestAC39KillBetweenWriteAndReplace:
 
         # The original file is still readable and uncorrupted: its bytes
         # and parsed row are exactly what the writer committed.
-        assert (base / "s1.md").read_bytes() == original_bytes
+        assert (base / f"{sid}.md").read_bytes() == original_bytes
         fresh = ScheduleStore(base, agent="miranda")
-        parsed = fresh.get("s1")
+        parsed = fresh.get(sid)
         assert parsed == original
         # The leftover temp is not mistaken for a schedule: the scan shows
-        # the two committed files as valid and reports nothing invalid.
+        # the committed files as valid and reports nothing invalid.  Ids are
+        # read from the store (their exact shape is FR43 implementation
+        # detail, settled by TestAC44StemDerivation); the kill helper's
+        # committed file must differ from the original's stem, proving it
+        # created a second schedule rather than touching the original.
         valid_now, invalid_now = fresh.scan()
-        assert {s.id for s in valid_now} == {"s1", "s2"}
+        assert len(valid_now) == 2
         assert invalid_now == []
+        other = [s.id for s in valid_now if s.id != sid]
+        assert len(other) == 1 and other[0] != sid
 
         # The leftover temp is present until one poll interval has passed,
         # then a sweep deletes it.
@@ -811,32 +818,285 @@ class TestAC39KillBetweenWriteAndReplace:
 
 
 # ---------------------------------------------------------------------------
-# AC37: sequential s<N> assignment; async facades over the directory store
+# AC44 (FR43, spc-1172): ``create`` derives the stem from ``label`` —
+# lowercase, runs of non-alphanumerics to single hyphens, trimmed to 40
+# characters, ``-2``/``-3`` suffixes on collision — falling back to a slug
+# of the payload's first words.  This replaces the sequential ``s<N>``
+# assignment the earlier AC37 slice deferred (the superseded
+# ``TestAC37IdAssignment`` cases are gone with it; the "create ignores the
+# incoming placeholder id and never overwrites" contract they pinned is
+# re-pinned below at AC44-r1/r2, where the two stems collide).
 # ---------------------------------------------------------------------------
 
-class TestAC37IdAssignment:
-    def test_create_ignores_placeholder_id_and_never_overwrites(self, tmp_path):
-        """Two creates with the same placeholder id produce s1 and s2."""
-        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        assert store.create(_make_schedule(id="s0")) == "s1"
-        assert store.create(_make_schedule(id="s0")) == "s2"
-        assert (tmp_path / "schedules" / "s1.md").is_file()
-        assert (tmp_path / "schedules" / "s2.md").is_file()
-        assert store.get("s1") is not None
-        assert store.get("s2") is not None
+class TestAC44StemDerivation:
+    """AC44 rows r1–r6 plus the charter-gate residual rulings 1–4."""
 
-    def test_create_continues_after_highest_existing_stem(self, tmp_path):
-        """A hand-authored s7.md moves the next create to s8."""
+    def test_create_stems_the_label(self, tmp_path):
+        """AC44-r1: label "Daily Digest" creates the stem ``daily-digest``.
+
+        The incoming ``row.id`` stays a placeholder the store ignores
+        (the AC37 contract, now against a derived stem), and the derived
+        stem is what the store, the directory and a fresh store all use.
+        """
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        _write_schedule_file(
-            tmp_path / "schedules", "s7.md",
-            USER_BASE + "next_run_at: '2026-10-21T07:00:00+00:00'\n",
-            "notes",
+        new_id = store.create(_make_schedule(id="s0", label="Daily Digest"))
+        assert new_id == "daily-digest"
+        assert (tmp_path / "schedules" / "daily-digest.md").is_file()
+        assert not (tmp_path / "schedules" / "s0.md").exists()
+        row = store.get("daily-digest")
+        assert row is not None and row.id == "daily-digest"
+        # The stem matches the store's single source of truth, _ID_STEM_RE.
+        assert store._stem_path(new_id) == tmp_path / "schedules" / "daily-digest.md"
+        # A fresh store over the same directory sees the same stem.
+        assert [s.id for s in ScheduleStore(tmp_path / "schedules", agent="miranda").list_for_agent("miranda")] == [
+            "daily-digest"
+        ]
+
+    def test_same_label_twice_gets_a_collision_suffix(self, tmp_path):
+        """AC44-r2: two creates with one label → ``daily-digest``, ``daily-digest-2``."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        first = store.create(_make_schedule(id="s0", label="Daily Digest"))
+        second = store.create(_make_schedule(id="s0", label="Daily Digest"))
+        assert first == "daily-digest"
+        assert second == "daily-digest-2"
+        assert (tmp_path / "schedules" / "daily-digest.md").is_file()
+        assert (tmp_path / "schedules" / "daily-digest-2.md").is_file()
+        # The first file was never overwritten: both rows read back with
+        # the label they were created with.
+        assert store.get("daily-digest").label == "Daily Digest"
+        assert store.get("daily-digest-2").label == "Daily Digest"
+
+    def test_oversized_label_trims_to_forty_characters(self, tmp_path):
+        """AC44-r3: a label slugging past 40 characters yields a stem ≤ 40
+        characters (FR43's "trimmed to 40 characters", the case table's
+        "body"), valid per ``_ID_STEM_RE``, with no uppercase anywhere."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        label = "digest " + "run " * 20  # slugs to 4+20*4-1 = 83 characters
+        new_id = store.create(_make_schedule(label=label))
+        assert len(new_id) <= 40
+        assert new_id == new_id.lower()
+        assert _ID_STEM_RE.match(new_id)
+        assert (tmp_path / "schedules" / f"{new_id}.md").is_file()
+        assert store.get(new_id) is not None
+
+    def test_create_never_produces_an_uppercase_stem(self, tmp_path):
+        """AC44: uppercase or oversized stems are never produced — every
+        stem the store creates passes the single-source ``_ID_STEM_RE``."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        labels = [
+            "Daily Digest",
+            "WEEKLY SYNC",
+            "Mixed CASE Label!!!",
+            "Ünïcödé Önly Label",  # no ASCII alphanumerics → payload fallback
+            "café ☕ morning",
+            "a" * 80,
+            "  spaced   out  ",
+            "digest/run@2026",
+        ]
+        ids = [store.create(_make_schedule(label=lab)) for lab in labels]
+        assert len(set(ids)) == len(labels)
+        for new_id in ids:
+            assert new_id == new_id.lower()
+            assert len(new_id) <= 40
+            assert _ID_STEM_RE.match(new_id), new_id
+            assert (tmp_path / "schedules" / f"{new_id}.md").is_file()
+        valid, invalid = store.scan()
+        assert invalid == []  # every file create wrote is a live schedule
+        assert sorted(s.id for s in valid) == sorted(ids)
+
+    def test_label_slugging_to_nothing_falls_back_to_payload_words(self, tmp_path):
+        """AC44-r4: label "!!!" slugs to nothing → the payload's first words.
+
+        Residual ruling 3 (the payload's first words through the same
+        rule): the command payload's command text is the word source, so
+        "echo fetch daily report" → ``echo-fetch-daily-report``.
+        """
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        new_id = store.create(_make_schedule(
+            label="!!!",
+            payload=json.dumps({"command": "echo fetch daily report", "cwd": None}),
+        ))
+        assert new_id == "echo-fetch-daily-report"
+        assert (tmp_path / "schedules" / "echo-fetch-daily-report.md").is_file()
+        assert store.get("echo-fetch-daily-report") is not None
+        # An agent payload falls back through its instruction text.
+        agent_id = store.create(_make_schedule(
+            label="???",
+            payload_type="agent",
+            payload=json.dumps({"agent": "miranda", "instruction": "Summarize the closed beads"}),
+        ))
+        assert agent_id == "summarize-the-closed-beads"
+        assert store.get(agent_id).label == "???"
+
+    def test_uppercase_named_file_on_disk_lists_invalid_never_folded(self, tmp_path):
+        """AC44-r5: a hand-dropped ``Stale.md`` lists as INVALID with reason
+        ``invalid id stem`` and is never folded onto a lowercase stem."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        keys = (
+            "platform: discord\nlabel: Stale\ncron: 0 7 * * *\n"
+            "type: command\ncommand: echo hi\non_miss: run_late\n"
+            "next_run_at: '2026-10-21T07:00:00+00:00'\n"
         )
-        assert store.create(_make_schedule(id="s0")) == "s8"
-        # Non-s<N> files do not affect numbering.
-        _write_schedule_file(tmp_path / "schedules", "standup.md", USER_BASE, "notes")
-        assert store.create(_make_schedule(id="s0")) == "s9"
+        _write_schedule_file(tmp_path / "schedules", "Stale.md", keys, "notes")
+
+        valid, invalid = store.scan()
+        assert valid == []  # never folded, never run, never claimed
+        assert [e.filename for e in invalid] == ["Stale.md"]
+        assert invalid[0].reason == "invalid id stem"
+        assert store.get("Stale") is None
+        assert store.get("stale") is None  # no silent fold to lowercase
+        assert store.due(NOW + timedelta(days=30)) == []
+        assert store.claim("Stale") is False
+        assert (tmp_path / "schedules" / "Stale.md").is_file()
+
+        # Creating a schedule whose label slugs to "stale" still works and
+        # lands on the lowercase file; the uppercase rival is untouched and
+        # still invalid.
+        new_id = store.create(_make_schedule(label="Stale"))
+        assert new_id == "stale"
+        valid, invalid = store.scan()
+        assert [s.id for s in valid] == ["stale"]
+        assert [(e.filename, e.reason) for e in invalid] == [("Stale.md", "invalid id stem")]
+
+    async def test_unknown_id_error_reports_the_stem(self, tmp_path):
+        """AC44-r6 (FR43/FR32): an unknown-ID error names the stem the caller
+        asked for, produced through the REAL tool and store, not a literal.
+
+        No schedule is created here, so a numeric ``s1`` is not a legal
+        stem for this store either; the tool's error must carry the stem
+        string the caller passed, unchanged.
+        """
+        from spctr.tools.schedule_tool import (
+            ScheduleOrigin,
+            ScheduleTool,
+            ScheduleTurnScope,
+            schedule_turn_scope,
+        )
+
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        tool = ScheduleTool(
+            store=store,
+            timezone="America/Phoenix",
+            agent_name="miranda",
+            origin_getter=lambda: None,
+            clock=lambda: NOW,
+        )
+        schedule_turn_scope.set(ScheduleTurnScope(
+            origin=ScheduleOrigin("miranda", "discord", "42", "<@42>", "100", "general")
+        ))
+        try:
+            assert await tool(action="cancel", id="missing-stem") == (
+                "Error: schedule 'missing-stem' not found"
+            )
+            assert await tool(action="run_now", id="Stale") == (
+                "Error: schedule 'Stale' not found"
+            )
+        finally:
+            schedule_turn_scope.set(None)
+
+    async def test_unknown_stem_get_is_a_miss(self, tmp_path):
+        """AC44-r6: ``get("missing-stem")`` is a miss and touches no path
+        outside the store directory."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sid = store.create(_make_schedule(label="Real One"))
+
+        assert store.get("missing-stem") is None
+        assert await store.get_async("missing-stem") is None
+        assert store.claim("missing-stem") is False
+        assert store.cancel("missing-stem") is False
+        assert store.reschedule("missing-stem", None, NOW) is False
+        # The live row and the directory are exactly as they were: only the
+        # store's own files exist, nothing outside the directory was
+        # created, read as a schedule or removed.
+        assert store.get(sid) is not None
+        assert {p.name for p in (tmp_path / "schedules").iterdir()} == {
+            f"{sid}.md", ".lock"
+        }
+
+    # ---- residual rulings (charter gate, binding) ----
+
+    def test_collision_suffix_chain_continues_past_dash_three(self, tmp_path):
+        """Residual ruling 1: the ``-N`` chain runs ``-2``, ``-3``, ``-4``,
+        ``-5`` while the suffixed stem fits the 40-character body limit."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        ids = [
+            store.create(_make_schedule(id="s0", label="Daily Digest"))
+            for _ in range(5)
+        ]
+        assert ids == [
+            "daily-digest",
+            "daily-digest-2",
+            "daily-digest-3",
+            "daily-digest-4",
+            "daily-digest-5",
+        ]
+        for new_id in ids:
+            assert (tmp_path / "schedules" / f"{new_id}.md").is_file()
+        valid, invalid = store.scan()
+        assert invalid == []
+        assert sorted(s.id for s in valid) == sorted(ids)
+
+    def test_suffix_at_the_cap_replaces_the_stems_tail(self, tmp_path):
+        """Residual ruling 2 (r4): colliding full-40-character base stem
+        takes the suffix by replacing tail characters, so the total stays
+        ≤ 40 and the result still matches ``_ID_STEM_RE``."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        label = "a" * 35 + " " + "b" * 4  # slugs to exactly 40 characters
+        base = store.create(_make_schedule(label=label))
+        assert base == "a" * 35 + "-" + "b" * 4
+        assert len(base) == 40
+
+        collide = store.create(_make_schedule(label=label))
+        assert collide != base
+        assert len(collide) <= 40, "the suffix must not push the stem past 40"
+        assert _ID_STEM_RE.match(collide)
+        assert collide == "a" * 35 + "-" + "b" * 2 + "-2"
+        assert (tmp_path / "schedules" / f"{collide}.md").is_file()
+        assert store.get(base) is not None and store.get(collide) is not None
+
+    def test_payload_fallback_slugs_through_the_same_rule(self, tmp_path):
+        """Residual ruling 3: the payload's first words go through the same
+        rule — lowercase, non-alphanumeric runs to single hyphens, leading
+        and trailing hyphens trimmed, body ≤ 40 characters."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        # Mixed case, a path and a URL are non-alphanumeric runs; the slug
+        # is lowercase with single hyphens and no leading/trailing hyphen.
+        first = store.create(_make_schedule(
+            label="!!!",
+            payload=json.dumps({
+                "command": "Run /usr/bin/Fetch --url=https://ex.io/x", "cwd": None,
+            }),
+        ))
+        assert first == "run-usr-bin-fetch-url-https-ex-io-x"
+        assert first == first.strip("-")
+        assert "--" not in first
+
+        # An over-long command is still trimmed to the 40-character body.
+        long = store.create(_make_schedule(
+            label="!!!",
+            payload=json.dumps({"command": "echo " + "word " * 30, "cwd": None}),
+        ))
+        assert long == long.lower()
+        assert len(long) <= 40
+        assert _ID_STEM_RE.match(long)
+        # Two distinct fallback commands never collide by accident.
+        assert first != long
+
+    def test_label_and_payload_both_slug_to_empty_raises(self, tmp_path):
+        """Residual ruling 4 (r5): label and payload both slugging to empty
+        raises ValueError naming the cause — never an ``s<N>`` fallback."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        with pytest.raises(ValueError) as excinfo:
+            store.create(_make_schedule(
+                label="!!! ???",
+                payload=json.dumps({"command": "@@@ ### ***", "cwd": None}),
+            ))
+        message = str(excinfo.value)
+        assert "label" in message and "payload" in message
+        # Nothing was assigned or written: no s<N> file, no schedule at all.
+        assert store.list_for_agent("miranda") == []
+        assert not (tmp_path / "schedules" / "s1.md").exists()
+        assert [p.name for p in (tmp_path / "schedules").iterdir() if p.suffix == ".md"] == []
 
 
 class TestAC37AsyncFacades:
@@ -845,39 +1105,39 @@ class TestAC37AsyncFacades:
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         assert await store.create_async(
             _make_schedule(next_run_at=NOW - timedelta(seconds=1))
-        ) == "s1"
+        ) == "test"
 
         store2 = ScheduleStore(tmp_path / "schedules", agent="miranda")
         due = await store2.due_async(NOW)
-        assert [s.id for s in due] == ["s1"]
+        assert [s.id for s in due] == ["test"]
 
-        assert await store.claim_async("s1") is True
-        assert await store.claim_async("s1") is False  # exactly-once
+        assert await store.claim_async("test") is True
+        assert await store.claim_async("test") is False  # exactly-once
 
         nxt = NOW + timedelta(days=1)
-        await store.advance_after_run_async("s1", nxt, NOW, "ok", None)
-        row = await store.get_async("s1")
+        await store.advance_after_run_async("test", nxt, NOW, "ok", None)
+        row = await store.get_async("test")
         assert row.next_run_at == nxt and row.last_status == "ok"
 
-        assert await store.cancel_async("s1") is True
-        assert await store.cancel_async("s1") is False
+        assert await store.cancel_async("test") is True
+        assert await store.cancel_async("test") is False
 
         rows = await store.list_for_agent_async("miranda")
         assert rows == []
-        assert await store.get_async("s1") is None
+        assert await store.get_async("test") is None
 
 
 class TestAC37Recovery:
     def test_claimed_row_is_recovered_by_a_fresh_store(self, tmp_path):
         """AC37-r1: a restart finds the schedule left at the claim sentinel."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
-        assert store.claim("s1") is True
+        sid = store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
+        assert store.claim(sid) is True
 
         # A restart: a fresh store object over the same directory.
         fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
         recovered = fresh.recover_claimed(NOW)
-        assert [s.id for s in recovered] == ["s1"]
+        assert [s.id for s in recovered] == [sid]
         assert recovered[0].next_run_at == datetime.fromisoformat(SENTINEL)
         assert recovered[0].status == "active"
         assert recovered[0].agent == "miranda"
@@ -886,55 +1146,55 @@ class TestAC37Recovery:
     def test_recover_claimed_scopes_to_platform(self, tmp_path):
         """AC37-r1: recovery honors the platform filter."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(
-            platform="discord", next_run_at=NOW - timedelta(seconds=1)
+        id_discord = store.create(_make_schedule(
+            label="discord row", platform="discord", next_run_at=NOW - timedelta(seconds=1)
         ))
-        store.create(_make_schedule(
-            platform="zulip", next_run_at=NOW - timedelta(seconds=1)
+        id_zulip = store.create(_make_schedule(
+            label="zulip row", platform="zulip", next_run_at=NOW - timedelta(seconds=1)
         ))
-        assert store.claim("s1") is True
-        assert store.claim("s2") is True
+        assert store.claim(id_discord) is True
+        assert store.claim(id_zulip) is True
 
         fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        assert [s.id for s in fresh.recover_claimed(NOW, platform="discord")] == ["s1"]
-        assert [s.id for s in fresh.recover_claimed(NOW, platform="zulip")] == ["s2"]
-        assert [s.id for s in fresh.recover_claimed(NOW)] == ["s1", "s2"]
+        assert [s.id for s in fresh.recover_claimed(NOW, platform="discord")] == [id_discord]
+        assert [s.id for s in fresh.recover_claimed(NOW, platform="zulip")] == [id_zulip]
+        assert [s.id for s in fresh.recover_claimed(NOW)] == [id_discord, id_zulip]
 
     def test_unclaimed_due_and_future_rows_are_not_recovered(self, tmp_path):
         """AC37-r1: only sentinel-stuck rows are recovered."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))  # s1 due
-        store.create(_make_schedule(next_run_at=NOW + timedelta(days=1)))     # s2 future
+        due_id = store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
+        store.create(_make_schedule(next_run_at=NOW + timedelta(days=1)))  # future
 
         fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
         assert fresh.recover_claimed(NOW) == []
         # The due file is still live and due; the future one still waits.
-        assert [s.id for s in fresh.due(NOW)] == ["s1"]
+        assert [s.id for s in fresh.due(NOW)] == [due_id]
 
     @pytest.mark.asyncio
     async def test_recover_claimed_async_matches_sync(self, tmp_path):
         """AC37-r1: the async facade returns the same recovered row."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
-        assert store.claim("s1") is True
+        sid = store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
+        assert store.claim(sid) is True
 
         fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
         recovered = await fresh.recover_claimed_async(NOW)
-        assert [s.id for s in recovered] == ["s1"]
+        assert [s.id for s in recovered] == [sid]
         assert recovered[0].next_run_at == datetime.fromisoformat(SENTINEL)
 
     def test_advance_after_run_clears_the_recovered_row(self, tmp_path):
         """A recovered row leaves the recovery set once the engine advances it."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
-        assert store.claim("s1") is True
+        sid = store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
+        assert store.claim(sid) is True
 
         fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        assert [s.id for s in fresh.recover_claimed(NOW)] == ["s1"]
+        assert [s.id for s in fresh.recover_claimed(NOW)] == [sid]
         nxt = NOW + timedelta(days=1)
-        fresh.advance_after_run("s1", nxt, NOW, "ok", None)
+        fresh.advance_after_run(sid, nxt, NOW, "ok", None)
         assert fresh.recover_claimed(NOW) == []
-        row = fresh.get("s1")
+        row = fresh.get(sid)
         assert row.next_run_at == nxt
         assert row.last_status == "ok"
 
@@ -953,10 +1213,10 @@ class TestAC37CustomStorePath:
         assert resolved == str(tmp_path / "custom" / "miranda")
 
         store = ScheduleStore(resolved, agent="miranda")
-        assert store.create(_make_schedule()) == "s1"
-        assert (tmp_path / "custom" / "miranda" / "s1.md").is_file()
-        assert store.get("s1") is not None
-        assert [s.id for s in store.list_for_agent("miranda")] == ["s1"]
+        assert store.create(_make_schedule()) == "test"
+        assert (tmp_path / "custom" / "miranda" / "test.md").is_file()
+        assert store.get("test") is not None
+        assert [s.id for s in store.list_for_agent("miranda")] == ["test"]
 
         # Nothing was written under the default state/{agent}/schedules/.
         state_root = Path(resolve_sr2_home()) / "state"
@@ -1118,10 +1378,10 @@ class TestScanPrimitive:
         )
         store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
         valid, invalid = store.scan()
-        assert [s.id for s in valid] == ["s1"]
+        assert [s.id for s in valid] == ["test"]
         assert [e.filename for e in invalid] == ["broken.md"]
-        assert [s.id for s in store.due(NOW)] == ["s1"]
-        assert store.claim("s1") is True
+        assert [s.id for s in store.due(NOW)] == ["test"]
+        assert store.claim("test") is True
         # The invalid file is never due and never claimed; cancel still
         # removes it (cancel is file deletion).
         assert store.claim("broken") is False
