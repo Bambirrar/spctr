@@ -129,7 +129,7 @@ class TestDefaultsAreSpecStrings:
             result = await _create(tool)
         finally:
             schedule_turn_scope.reset(token)
-        assert result == "Schedule s1 set: Mon 09:00 MST in #general (command: echo x)"
+        assert result == "Schedule echo-x set: Mon 09:00 MST in #general (command: echo x)"
 
     async def test_zulip_destination_with_topic(self, tmp_path):
         tool = _make_tool(tmp_path)
@@ -140,13 +140,13 @@ class TestDefaultsAreSpecStrings:
         finally:
             schedule_turn_scope.reset(token)
         assert result == (
-            "Schedule s1 set: Mon 09:00 MST in #dev-notes > schedules "
+            "Schedule echo-x set: Mon 09:00 MST in #dev-notes > schedules "
             "(command: echo x)"
         )
         # The bare tool has no namer seam: the reloaded file shows the
         # stored destination ID (spc-996/AC47-r4), next Monday is the 26th.
         assert listing == (
-            "s1 Mon 2026-10-26 09:00 MST cron=0 9 * * 1 "
+            "echo-x Mon 2026-10-26 09:00 MST cron=0 9 * * 1 "
             "#42 > schedules command: echo x [never run]"
         )
 
@@ -156,7 +156,7 @@ class TestDefaultsAreSpecStrings:
         try:
             assert await tool(action="list") == "No schedules."
             await _create(tool)
-            assert await tool(action="cancel", id="s1") == "Cancelled schedule s1"
+            assert await tool(action="cancel", id="echo-x") == "Cancelled schedule echo-x"
         finally:
             schedule_turn_scope.reset(token)
 
@@ -169,8 +169,8 @@ class TestDefaultsAreSpecStrings:
         token = _open_scope(_discord_origin())
         try:
             await _create(tool)
-            assert await tool(action="run_now", id="s1") == (
-                "Schedule s1 executed. Next run remains as scheduled."
+            assert await tool(action="run_now", id="echo-x") == (
+                "Schedule echo-x executed. Next run remains as scheduled."
             )
         finally:
             schedule_turn_scope.reset(token)
@@ -223,7 +223,7 @@ class TestDefaultsAreSpecStrings:
                 "Error: schedule 's9' not found"
             )
             await _create(empty)
-            assert await empty(action="run_now", id="s1") == (
+            assert await empty(action="run_now", id="echo-x") == (
                 "Error: schedule engine not available"
             )
 
@@ -292,21 +292,22 @@ class TestOverrides:
         token = _open_scope(_discord_origin())
         try:
             assert await _create(tool) == (
-                "SET s1@Mon 09:00 MST-><general>:command/echo x"
+                "SET echo-x@Mon 09:00 MST-><general>:command/echo x"
             )
             ztoken = _open_scope(_zulip_origin())
             try:
+                # Second same-payload create → the FR43 collision suffix.
                 assert await _create(tool) == (
-                    "SET s2@Mon 09:00 MST-><dev-notes|schedules>:command/echo x"
+                    "SET echo-x-2@Mon 09:00 MST-><dev-notes|schedules>:command/echo x"
                 )
             finally:
                 schedule_turn_scope.reset(ztoken)
             rows = (await tool(action="list")).split("\n")
             assert rows[0] == (
-                "s1|Mon 2026-10-26 09:00 MST|0 9 * * 1|<100>|command|echo x|-"
+                "echo-x|Mon 2026-10-26 09:00 MST|0 9 * * 1|<100>|command|echo x|-"
             )
             assert rows[1] == (
-                "s2|Mon 2026-10-26 09:00 MST|0 9 * * 1|<42|schedules>"
+                "echo-x-2|Mon 2026-10-26 09:00 MST|0 9 * * 1|<42|schedules>"
                 "|command|echo x|-"
             )
         finally:
@@ -327,8 +328,8 @@ class TestOverrides:
         try:
             assert await tool(action="list") == "nothing scheduled"
             await _create(tool)
-            assert await tool(action="run_now", id="s1") == "ran s1"
-            assert await tool(action="cancel", id="s1") == "gone s1"
+            assert await tool(action="run_now", id="echo-x") == "ran echo-x"
+            assert await tool(action="cancel", id="echo-x") == "gone echo-x"
         finally:
             schedule_turn_scope.reset(token)
 
@@ -385,7 +386,7 @@ class TestOverrides:
             assert await bare(action="cancel", id="s9") == "gone 's9'"
             assert await bare(action="run_now", id="s9") == "gone 's9'"
             await _create(bare)
-            assert await bare(action="run_now", id="s1") == "no engine"
+            assert await bare(action="run_now", id="echo-x") == "no engine"
 
             t_none = _make_tool(tmp_path / "a", texts=texts, resolver=none_resolver)
             assert await _create(t_none, channel="ghost") == "no channel ghost"
