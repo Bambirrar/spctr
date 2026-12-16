@@ -61,8 +61,9 @@ whole-config reload:
   re-records ``other``, and a mention of a human — a quote-reply
   ``@_**Name|id** [said]`` attribution included — or an untagged message
   changes nothing. A message in a topic recorded ``other`` is dropped
-  silently before the ``!stop`` check, the Session probe, the
-  ``mention_only`` gate and the indicator; a topic recorded ``self``
+  silently before the ``!stop`` and ``!model`` checks (one shared owner
+  gate, spctr-27), the Session probe, the ``mention_only`` gate and
+  the indicator; a topic recorded ``self``
   plays the role an active Session plays for ``mention_only``. A failed
   seed fetch records nothing — not even a claim from the trigger message
   itself — and evaluation proceeds as today (fail-open: a transport
@@ -1298,12 +1299,12 @@ class ZulipInterface:
 
         Called only under ``topic_owner_routing``, by ``_handle_message``
         (before the ``!stop`` check and all turn machinery) and by the
-        ``!stop`` fast path (:meth:`_owned_stop`). The first event for an
-        unrecorded topic resolves the topic's seed window — one bounded
-        fetch, cached whatever its value; a failed fetch records nothing
-        (not even a claim from this message's own mentions) and the caller
-        routes as today. Then
-        the later-message claim rule applies to *content*: a self-mention
+        ``!stop`` / ``!model`` fast path (:meth:`_owner_gated_command`).
+        The first event for an unrecorded topic resolves the topic's seed
+        window — one bounded fetch, cached whatever its value; a failed
+        fetch records nothing (not even a claim from this message's own
+        mentions) and the caller routes as today. Then the later-message
+        claim rule applies to *content*: a self-mention
         claims the topic, a mention of another bot hands it away, and a
         human mention or an untagged message changes nothing.
         """
