@@ -112,10 +112,15 @@ class ZulipConfig(BaseModel):
         stop_turn_message: Stream mode: reply after stopping a topic turn.
         stop_idle_message: Stream mode: reply when ``!stop`` finds no turn.
         model_none_message: ``!model`` reply when no model profiles exist.
-        model_list_message: Bare ``!model`` reply; ``{names}`` lists profiles.
+        model_list_message: Bare ``!model`` reply; ``{names}`` lists profiles
+            in declaration order and ``{active}`` is the profile in force
+            (spctr-27). A template that omits ``{active}`` still renders.
         model_unknown_message: ``!model`` reply for an unknown profile;
             ``{name}`` and ``{names}``.
         model_switched_message: ``!model`` reply after a switch; ``{name}``.
+        model_active_marker: Text appended to the active profile's name in a
+            bare ``!model`` listing (spctr-27, FR 5). It never reaches the
+            switch, unknown or none replies.
         idle_ttl: Stream mode (spc-1136, FR35): seconds after which the
             interface stops the process with exit 0 when no admitted
             inbound message arrived and no turn ran the whole time (a
@@ -176,9 +181,11 @@ class ZulipConfig(BaseModel):
     stop_turn_message: str = "⏹ stopped"
     stop_idle_message: str = "nothing running"
     model_none_message: str = "No models are configured."
-    model_list_message: str = "Available models: {names}"
+    model_list_message: str = "Available models: {names} (active: {active})"
     model_unknown_message: str = "Unknown model '{name}'. Available: {names}"
     model_switched_message: str = "Switched to model '{name}'."
+    # Bare ``!model`` listing (spctr-27, FR 5): appended to the active name.
+    model_active_marker: str = " ← active"
     # Ephemeral chat instance (spc-1136, FR35/FR36): settable `zulip` block
     # fields, read once at startup (the startup block is pinned for the life
     # of the process) and therefore needing a restart to change. The CLI

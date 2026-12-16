@@ -252,9 +252,10 @@ pipeline:
 #   stop_turn_message: "⏹ stopped"
 #   stop_idle_message: "nothing running"
 #   model_none_message: "No models are configured."
-#   model_list_message: "Available models: {names}"
+#   model_list_message: "Available models: {names} (active: {active})"   # {names} marks the active profile, {active} is it
 #   model_unknown_message: "Unknown model '{name}'. Available: {names}"
 #   model_switched_message: "Switched to model '{name}'."
+#   model_active_marker: " ← active"     # appended to the active name in a bare listing
 
 # Direct-mode alternative: replace the Zulip block above; --interface zulip selects it.
 # Example peer 8 is a placeholder: use the intended human's user ID.

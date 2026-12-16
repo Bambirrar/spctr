@@ -94,6 +94,7 @@ import enum
 import logging
 import time
 import urllib.parse
+from collections.abc import Awaitable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -189,6 +190,22 @@ def parse_model_command(content: str) -> str:
     """The profile name a ``!model`` command names ("" for a bare listing)."""
     stripped = content.strip()
     return stripped[len("!model"):].strip().lower()
+
+
+def _format_tolerant(template: str, /, **keywords: Any) -> str:
+    """``str.format`` that leaves an unfilled placeholder as the template wrote it.
+
+    A deployment whose template omits one of the placeholders (a pre-bead
+    ``model_list_message`` with no ``{active}``, say) still renders: an
+    unused placeholder is simply never asked for, and an unknown one is
+    written through instead of raising.
+    """
+
+    class _Tolerant(dict[str, Any]):
+        def __missing__(self, key: str) -> str:
+            return "{" + key + "}"
+
+    return template.format_map(_Tolerant(**keywords))
 
 
 def _format_handoff_duration(duration_s: float) -> str:
@@ -946,17 +963,43 @@ class ZulipInterface:
             return
         channel_id = message["stream_id"]
         topic = str(message.get("subject", ""))
-        if is_stop_command(str(message.get("content", ""))):
+        content = str(message.get("content", ""))
+        if is_stop_command(content):
             if config.topic_owner_routing:
                 # The stop stays a fast path, but ownership gates it
                 # first (spc-1071): a non-owner's !stop is dropped.
                 asyncio.create_task(
-                    self._owned_stop(
-                        channel_id, topic, message.get("content")
+                    self._owner_gated_command(
+                        channel_id,
+                        topic,
+                        message.get("content"),
+                        lambda: self._stop_topic(channel_id, topic),
                     )
                 )
             else:
                 asyncio.create_task(self._stop_topic(channel_id, topic))
+            return
+        if is_model_command(content):
+            # spctr-27: a model switch is process-wide, so the ``!model``
+            # command is answered by the topic's owner alone. The listing
+            # does no Session work either, so it takes this same fast path,
+            # behind the same single owner gate as ``!stop``: no second if
+            # beside the first, and the next command inherits the rule.
+            if config.topic_owner_routing:
+                asyncio.create_task(
+                    self._owner_gated_command(
+                        channel_id,
+                        topic,
+                        message.get("content"),
+                        lambda: self._handle_model_command(
+                            channel_id, topic, content
+                        ),
+                    )
+                )
+            else:
+                asyncio.create_task(
+                    self._handle_model_command(channel_id, topic, content)
+                )
             return
         frame_id = topic_frame_id(
             self._agent.config.agent.name,
@@ -1028,12 +1071,27 @@ class ZulipInterface:
         if not models:
             await self._send_reply(channel_id, topic, texts.model_none_message)
             return
-        names = ", ".join(models)  # declaration order, as configured
+        active = getattr(self._agent.config, "active_model", "") or ""
         if not name:
+            # FR 5 (spctr-27): the active profile carries the configured
+            # marker, and {active} is the profile in force — the agent's
+            # applied active_model, which this interface keeps retargeted
+            # after a switch (``_active_model_override``), never the on-disk
+            # value the file alone carries.
+            marker = texts.model_active_marker
+            listed = ", ".join(
+                f"{profile}{marker}" if profile == active else profile
+                for profile in models
+            )
             await self._send_reply(
-                channel_id, topic, texts.model_list_message.format(names=names)
+                channel_id,
+                topic,
+                _format_tolerant(
+                    texts.model_list_message, names=listed, active=active
+                ),
             )
             return
+        names = ", ".join(models)  # declaration order, as configured
         if name not in models:
             await self._send_reply(
                 channel_id, topic,
@@ -1049,20 +1107,30 @@ class ZulipInterface:
             channel_id, topic, texts.model_switched_message.format(name=name)
         )
 
-    async def _owned_stop(
-        self, channel_id: int, topic: str, content: Any
-    ) -> str | None:
-        """A ``!stop`` under ``topic_owner_routing`` (spc-1071).
+    async def _owner_gated_command(
+        self,
+        channel_id: int,
+        topic: str,
+        content: Any,
+        work: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """One owner gate for every owner-only chat command (spctr-27, FR 3).
 
-        The ownership drop runs first — the fast path cannot answer a
-        ``!stop`` in a topic another bot owns — and the stop itself stays
-        off the topic queue, exactly as the flag-off path.
+        Called only under ``topic_owner_routing``, by the poller's dispatch
+        fast path for ``!stop`` and ``!model`` alike: the ownership drop runs
+        first — the fast path cannot answer a command in a topic another bot
+        owns — and the command itself stays off the topic queue, exactly as
+        the flag-off path. A dropped command returns without calling *work*:
+        no reply, no ``apply_config``, no override write, no Session. A
+        ``!stop`` therefore behaves here precisely as the previous
+        ``_owned_stop`` did; the gate is shared so the next command added
+        inherits the rule instead of rediscovering it.
         """
         if await self._dropped_by_owner(channel_id, topic, content):
-            # Another bot owns this topic: no stop, no reply.
+            # Another bot owns this topic: no command, no reply.
             # (dec: dec-712)
             return None
-        return await self._stop_topic(channel_id, topic)
+        return await work()
 
     async def _handle_in_topic(
         self,
