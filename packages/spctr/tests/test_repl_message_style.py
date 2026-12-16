@@ -1,35 +1,38 @@
-"""spctr-29: REPL message styling — user echo vs agent reply backgrounds.
+"""spctr-34 (increment 2): REPL message styling — the input area carries the user background.
 
-Transcribes the spctr-29 case table (AC 1-4) through the in-memory Rich
-sink harness (same idiom as tests/test_repl_streaming.py's
-``_make_repl_with_sink``) driving a real ``REPLInterface.run()`` loop with
-scripted prompt input.  AC 5 (streaming erase contract with the new
-backgrounds in place) is proven by the untouched pyte replay scenarios in
-tests/test_repl_pty.py, which exercise this module's constants through a
-real terminal.
+Rewritten from the increment-1 file (spctr-29) per the contract's "Note for A":
+increment 2 deletes the post-submit ``You:`` echo — live review showed prompt_toolkit
+leaves the submitted ``> text`` line in scrollback, so the echo duplicated the
+message.  These tests transcribe the spctr-34 case table:
 
-The seams under test are the spec Interfaces section's module-level names
-in spctr.interfaces.repl: ``USER_MSG_STYLE`` / ``AGENT_MSG_STYLE`` and
-``render_user_echo(text) -> Text``.
+* AC1-r1 (pty)  the submitted line appears exactly once, on the user background,
+                and no ``You:`` echo line is printed.
+* AC1-r2 (unit) ``render_user_echo`` is gone from the module.
+* AC2-r1 (pty)  a multi-line buffer keeps one background across its continuation rows.
+* AC3-r1 (unit) committed agent Markdown carries AGENT_MSG_STYLE, distinct from the
+                input-area background, in the final-round and per-tool-call commits.
+* AC4-r1 (unit) NO_COLOR=1: the prompt session applies no background to the default
+                token and the commit print carries ``style=None``.
+* AC5-r1        the pyte erase-guard scenarios in tests/test_repl_pty.py, unchanged.
 
-AC4 pinning note: the repo's frozen plain-output contract
-(test_repl_no_forced_wrap.py, AC5) reads "NO_COLOR strips colour, as
-before; Rich still emits bold/italic", and the existing banner/status
-markup keeps emitting bold/dim foregrounds under NO_COLOR today.  AC 4's
-"no background (or other) styling" is therefore pinned at the two new
-touch points (echo, committed reply): no SGR sequence setting a
-background color attribute (40-47, 100-107, or a truecolor `;4;` set) may
-appear on the echo's or the commit's rendered lines.
+The pty rows (AC1-r1, AC2-r1) live in tests/test_repl_pty.py, which drives the
+whole REPL through a real terminal and replays the bytes through pyte; this file
+covers the unit rows and pins the increment-2 module surface.
+
+Known prompt_toolkit quirk this bead's implementation note depends on: the spec
+writes the default-token key as ``'.'``, but prompt_toolkit 3.0.53 only treats a
+rule with an *empty* class-name key as the default-token rule (a literal ``'.'``
+key never matches, because the renderer asks for style string ``''`` and ``'.'``
+is parsed as an inline color).  So no test here inspects the style *dict*; they
+ask the constructed session's resolved renderer style for the default-token
+attributes, and the pty rows read what the terminal emulator actually shows.
 """
 from __future__ import annotations
 
 import re
 
-import pytest
-
 _SGR = re.compile(r"\x1b\[[0-9;]*m")
 _ANSI_ALL = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_ANSI_OSC = re.compile(r"\x1b\][0-9;]*[^\a\x1b]*(?:\a|\x1b\\)")
 
 
 def _line_sink():
@@ -60,30 +63,16 @@ def _make_repl_with_sink():
 
 
 def _output(sink) -> str:
+    """The plain (SGR-stripped) stream the sink received."""
     return _SGR.sub("", "".join(sink.chunks))
 
 
-#: Renderable classes accepted as "a committed agent round": the module's
-#: render_markdown return type plus the stock Rich Markdown.  A faithful
-#: implementation must commit through render_markdown (the existing _commit
-#: path — the spec names it), but its return type is an implementation
-#: detail pinned by test_repl_streaming.py, so matching the family here
-#: keeps this file from over-pinning across a possible refactor.
-def _is_markdown(obj) -> bool:
-    """True for a committed agent round (a markdown renderable)."""
-    from rich.markdown import Markdown
+def _as_style(style) -> object | None:
+    """Coerce None | str | Style into a Rich Style (None stays None).
 
-    import spctr.interfaces.repl as repl_mod
-
-    return isinstance(obj, (type(repl_mod.render_markdown("x")), Markdown))
-
-
-def _as_style(style):
-    """Coerce None | str | Style into a Style (None stays None).
-
-    The spec fixes the constants' roles, not their values; an implementer
-    may hold them as strings or as rich Style objects, and renderables may
-    carry either.  Tests compare resolved styles, never spellings.
+    The spec fixes the constants' roles, not their values; an implementer may
+    hold them as strings or as Rich Style objects, and print kwargs may carry
+    either.  Tests compare resolved styles, never spellings.
     """
     from rich.style import Style
 
@@ -94,58 +83,63 @@ def _as_style(style):
     return Style.parse(str(style))
 
 
-def _style_bg(style) -> object | None:
-    """The background color carried by a Rich style (or style string), else None."""
+def _style_bg(style):
+    """The background color a Rich style (or style string) carries, else None."""
     resolved = _as_style(style)
     return resolved.bgcolor if resolved is not None else None
 
 
-def _has_background_sgr(line: str) -> bool:
-    """True if any SGR sequence in *line* sets a background color."""
-    for match in re.finditer(r"\x1b\[([0-9;]*)m", line):
-        for param in match.group(1).split(";"):
-            if param.isdigit() and 40 <= int(param) <= 47:
-                return True
-            if param.isdigit() and 100 <= int(param) <= 107:
-                return True
-    return False
+def _is_markdown(obj) -> bool:
+    """True for a committed agent round (a markdown renderable).
 
-
-def _render_lines(args, kwargs, *, width: int = 100) -> list[str]:
-    """Render one recorded console.print call in a scratch console.
-
-    Returns the physical lines (ANSI included) that the print emits, so a
-    test can inspect the styling actually produced by that print alone —
-    never touching the surrounding banner/status output.
+    Accepts the module's render_markdown return type plus stock Rich Markdown:
+    which class an implementation commits through is an implementation detail
+    pinned elsewhere; what AC 3 pins is the background the print renders with.
     """
-    import io
+    import spctr.interfaces.repl as repl_mod
+    from rich.markdown import Markdown
 
-    from rich.console import Console
-
-    buf = io.StringIO()
-    scratch = Console(file=buf, force_terminal=True, width=width, soft_wrap=True)
-    scratch.print(*args, **kwargs)
-    text = buf.getvalue()
-    text = _ANSI_OSC.sub("", text)
-    text = re.sub(r"\x1b\[\?25[hl]", "", text)
-    return [ln for ln in text.split("\n") if _ANSI_ALL.sub("", ln).strip()]
+    return isinstance(obj, (type(repl_mod.render_markdown("x")), Markdown))
 
 
-def _plain_content(obj) -> str:
-    """The submitted-message part of an echo's plain text (label stripped)."""
-    if isinstance(obj, str):
-        return obj
-    plain = getattr(obj, "plain", "")
-    return plain[len("You: "):] if plain.startswith("You: ") else plain
+def _make_prompt_session_isolated(monkeypatch, tmp_path):
+    """One REAL session from spctr's own ``_make_prompt_session`` factory.
+
+    ``_history_file`` is the path seam the factory uses, kept off the
+    developer's ``~/.spctr/history``.  The run-loop rows patch the factory
+    itself; the rows that inspect the constructed session's style go through
+    this helper, which builds via the production factory (spec Interfaces:
+    "tests patch this function; unit rows can inspect the constructed
+    session's style directly").  Function (not fixture) so tests that set
+    NO_COLOR can build the session *after* the env var is in place.
+    """
+    from spctr.interfaces import repl as repl_mod
+
+    monkeypatch.setattr(repl_mod, "_history_file", lambda: tmp_path / "history")
+    return repl_mod._make_prompt_session(None)
+
+
+def _default_token_bg(session):
+    """The background the session resolves for the default (unstyled) token.
+
+    prompt_toolkit merges the session ``style`` into the application's renderer
+    style; the renderer asks that merged style for the attributes of the empty
+    style string for every character of typed text (spy-verified: buffer cells
+    carry style string ``''``, the prefix ``class:prompt``).  ``bgcolor == ''``
+    means "no background".
+    """
+    merged = session.app.renderer.style
+    return merged.get_attrs_for_style_str("").bgcolor
+
+
+def _session_prompt_attrs_bg(session):
+    """Background resolved for the prompt-prefix style string ('class:prompt')."""
+    merged = session.app.renderer.style
+    return merged.get_attrs_for_style_str("class:prompt").bgcolor
 
 
 class _PrintRecorder:
-    """console.print replacement recording every print, passing through.
-
-    Every call is recorded and forwarded to the real print, so the sink
-    holds the fully rendered stream (echo bytes, committed rounds, status
-    lines) in true print order alongside the recorded call arguments.
-    """
+    """console.print replacement recording every print, passing through."""
 
     def __init__(self, console) -> None:
         self.entries: list[tuple[tuple, dict]] = []
@@ -156,18 +150,19 @@ class _PrintRecorder:
         return self._real(*args, **kwargs)
 
 
-async def _drive_turn(
-    monkeypatch, inputs: list[str], stream_events: list | None = None
-) -> tuple:
+async def _drive_turn(monkeypatch, inputs, stream_events=None, env=None):
     """Run a real REPLInterface.run() loop over scripted prompt inputs.
 
-    Returns (iface, sink, recorder).  Each non-slash input runs one full
-    turn streaming *stream_events*; the loop then gets an EOF and exits.
-    Harness idiom from test_repl_streaming.py's
-    ``test_run_loop_processes_commands_and_text`` /
-    test_repl_skills_freshness.py's ``_patch_prompt``.
+    Same harness as the accepted increment-1 tests (test_repl_streaming's
+    run-loop idiom): the prompt-session factory seam is patched, so the loop
+    itself — banner, dispatch, turn, commits — is the production code.
+    Returns (iface, sink, recorder).
     """
     from spctr.events import AgentDone
+
+    if env:
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
 
     sentinel = object()
     queue = iter([*inputs, sentinel])
@@ -212,279 +207,123 @@ async def _drive_turn(
 
 
 # ---------------------------------------------------------------------------
-# AC1 — user echo: exactly one, verbatim, user background, before agent output
+# AC1-r2 — unit: the echo is deleted, and the seam constants exist
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_ac1_r1_user_echo_printed_once_before_agent_output(monkeypatch) -> None:
-    """AC1-r1: submitting `hello agent` prints exactly one echo renderable
-    whose plain text equals the input, carrying the user background style,
-    printed before any agent output print."""
-    from spctr.events import AgentTextDelta
-    from spctr.interfaces.repl import USER_MSG_STYLE, render_user_echo
+def test_ac1_r2_render_user_echo_gone_from_module() -> None:
+    """AC1-r2: importing spctr.interfaces.repl yields no ``render_user_echo``
+    attribute (increment 2 deletes the echo; spec AC1: "`render_user_echo` is
+    gone from the module")."""
+    import spctr.interfaces.repl as repl_mod
 
-    _iface, sink, printed = await _drive_turn(
-        monkeypatch, ["hello agent"], [AgentTextDelta(text="**agent** reply")]
+    assert not hasattr(repl_mod, "render_user_echo"), (
+        "increment 2 deletes render_user_echo; it is still present on the module"
     )
+    # ...and no caller survives in the run loop (the delete must be complete,
+    # not merely a renamed symbol).
+    import inspect
 
-    # Exactly one print is the echo: its submitted-message text (optional
-    # "You: " label aside) equals the input.
-    submitted = "hello agent"
-    echo_candidates = [
-        i
-        for i, (args, _k) in enumerate(printed.entries)
-        if args and _plain_content(args[0]) == submitted
-    ]
-    assert len(echo_candidates) == 1, (
-        "expected exactly one echo renderable whose plain text is "
-        f"{submitted!r}; found {len(echo_candidates)} among "
-        f"{len(printed.entries)} prints"
-    )
-    echo_index = echo_candidates[0]
-    echo_args, echo_kwargs = printed.entries[echo_index]
-    echo_renderable = echo_args[0]
+    assert "render_user_echo" not in inspect.getsource(repl_mod.REPLInterface.run)
 
-    # The echo carries the user background style — on the renderable or
-    # via print(style=...), both render identically (the spec's
-    # render_user_echo carries it on the Text).
-    echo_bg = _style_bg(getattr(echo_renderable, "style", None)) or _style_bg(
-        echo_kwargs.get("style")
-    )
-    assert echo_bg is not None, "the user echo must carry a background style"
-    user_bg = _as_style(USER_MSG_STYLE).bgcolor
+
+def test_ac1_r2_supporting_seam_module_surface() -> None:
+    """Supporting seam (spec Interfaces): the increment-2 module keeps the two
+    Rich constants, gains PROMPT_INPUT_BG (prompt_toolkit syntax, equivalent
+    grey to USER_MSG_STYLE) and the ``_make_prompt_session`` test seam.
+
+    Row AC1-r1 depends on this surface; pinning it here separates "module
+    surface missing" from "rendered background absent" when rows go red."""
+    import spctr.interfaces.repl as repl_mod
+
+    assert hasattr(repl_mod, "_make_prompt_session")
+    for name in ("USER_MSG_STYLE", "AGENT_MSG_STYLE", "PROMPT_INPUT_BG"):
+        assert hasattr(repl_mod, name), f"{name} must remain in the module"
+
+    user_bg = _style_bg(repl_mod.USER_MSG_STYLE)
+    agent_bg = _style_bg(repl_mod.AGENT_MSG_STYLE)
     assert user_bg is not None, "USER_MSG_STYLE must carry a background"
-    assert echo_bg == user_bg, (
-        f"echo background {echo_bg!r} must match USER_MSG_STYLE "
-        f"{USER_MSG_STYLE!r}"
+    assert agent_bg is not None, "AGENT_MSG_STYLE must carry a background"
+    assert user_bg != agent_bg, "user and agent backgrounds must stay distinct"
+
+    # PROMPT_INPUT_BG is prompt_toolkit syntax: parse it with prompt_toolkit
+    # (NOT Rich — the spec notes the two renderers spell backgrounds
+    # differently) and check it names a real background colour.
+    from prompt_toolkit.styles import Style as PromptStyle
+
+    attrs = PromptStyle.from_dict({"x": repl_mod.PROMPT_INPUT_BG}).get_attrs_for_style_str(
+        repl_mod.PROMPT_INPUT_BG
     )
-    # The renderable is the spec seam's product for this input.
-    reference = render_user_echo(submitted)
-    assert reference.plain in (submitted, f"You: {submitted}")
-    assert _plain_content(reference) == submitted
-    assert (
-        _style_bg(reference.style) or _style_bg(USER_MSG_STYLE)
-    ) == echo_bg
-
-    # Printed before any agent output print: no committed agent round
-    # (render_markdown renderable) precedes the echo...
-    for i in range(echo_index):
-        args, _ = printed.entries[i]
-        assert not (args and _is_markdown(args[0])), (
-            f"an agent round was committed before the echo (print {i})"
-        )
-    # ...and on the rendered bytes the echo text precedes the agent reply.
-    plain = _output(sink)
-    assert plain.index(submitted) < plain.index("agent reply"), (
-        "the user echo must be printed before any agent output"
+    assert attrs.bgcolor, (
+        f"PROMPT_INPUT_BG {repl_mod.PROMPT_INPUT_BG!r} must set a background in "
+        "prompt_toolkit syntax"
     )
-
-
-@pytest.mark.asyncio
-async def test_ac1_r2_multiline_echo_is_one_block(monkeypatch) -> None:
-    """AC1-r2: multi-line input `line one\nline two` echoes as one block —
-    a single renderable containing both lines verbatim (newline preserved)."""
-    _iface, _sink, printed = await _drive_turn(
-        monkeypatch, ["line one\nline two"]
-    )
-
-    # Exactly one echo print carries the whole multi-line text.
-    submitted = "line one\nline two"
-    block_indexes = [
-        i
-        for i, (args, _k) in enumerate(printed.entries)
-        if args and _plain_content(args[0]) == submitted
-    ]
-    assert len(block_indexes) == 1, (
-        "multi-line input must echo as a single block renderable containing "
-        f"both lines verbatim; found {len(block_indexes)} of "
-        f"{len(printed.entries)} prints"
-    )
-    echo = printed.entries[block_indexes[0]][0][0]
-    # Newline preserved inside the single renderable.
-    assert "\n" in echo.plain
-    assert "line one" in echo.plain and "line two" in echo.plain
-
-    # No echo split into per-line renders: no other print is just one line.
-    for i, (args, _k) in enumerate(printed.entries):
-        if i == block_indexes[0]:
-            continue
-        plain = _plain_content(args[0]) if args else ""
-        assert plain not in ("line one", "line two"), (
-            f"echo split into per-line renders (print {i}): {plain!r}"
-        )
 
 
 # ---------------------------------------------------------------------------
-# AC2 — markup-safe: bracket tags echo verbatim, no MarkupError
+# AC3-r1 — unit: committed agent rounds carry AGENT_MSG_STYLE, distinct from
+#          the input-area background (final round + per-tool-call round)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_ac2_r1_bracket_input_echoes_verbatim_no_markup(monkeypatch) -> None:
-    """AC2-r1: input `[dim]literal[/dim] bold **text**` echoes verbatim as
-    plain text — no markup applied, no MarkupError raised."""
-    from rich.markup import MarkupError
-    from rich.style import Style
+def _assert_commit_bg(entry_kwargs, agent_bg) -> None:
+    """The commit print must carry the agent background on its style kwarg."""
+    style_bg = _style_bg(entry_kwargs.get("style"))
+    assert style_bg == agent_bg, (
+        f"committed agent round style {entry_kwargs.get('style')!r} must render "
+        f"on AGENT_MSG_STYLE's background {agent_bg!r}, got {style_bg!r}"
+    )
+
+
+async def test_ac3_r1_final_round_commit_carries_agent_bg_distinct_from_input_area(
+    monkeypatch, tmp_path
+) -> None:
+    """AC3-r1 (final round): a turn's final commit prints Markdown with
+    ``style=`` equal to AGENT_MSG_STYLE, and that background differs from the
+    background the real prompt session applies to the input area."""
     from spctr.events import AgentTextDelta
-    from spctr.interfaces.repl import USER_MSG_STYLE, render_user_echo
-
-    input_text = "[dim]literal[/dim] bold **text**"
-
-    # Seam contract: render_user_echo is markup-safe.  Interpreting the
-    # [dim] tag through Rich markup would raise MarkupError here.
-    try:
-        echo = render_user_echo(input_text)
-    except MarkupError:
-        pytest.fail("render_user_echo applied markup to bracket-tagged input")
-    assert _plain_content(echo) == input_text, (
-        f"echo must carry the input verbatim as plain text; got {echo.plain!r}"
-    )
-    # Markup not applied to the body: inside the submitted-text region the
-    # only style may be the block's USER_MSG_STYLE background — a parsed
-    # [dim] would leave a dim span over the body.
-    parsed = _as_style(USER_MSG_STYLE)
-    label_len = len(echo.plain) - len(input_text)
-    for start, end, span_style in echo.spans:
-        span_style = (
-            Style.parse(span_style) if isinstance(span_style, str) else span_style
-        )
-        if end <= label_len:
-            continue  # optional label region styling is free
-        assert not span_style.dim, (
-            f"markup applied to the echo body: span ({start}, {end}) {span_style!r}"
-        )
-        if span_style.bgcolor is not None:
-            assert span_style.bgcolor == parsed.bgcolor
-
-    # End to end: submitting the bracket input through the run loop raises
-    # no MarkupError and the echo lands verbatim.
-    _iface, sink, printed = await _drive_turn(
-        monkeypatch, [input_text], [AgentTextDelta(text="ok")]
-    )
-    # (A MarkupError raised inside run() fails this test by propagation.)
-    echoes = [
-        (args, kwargs)
-        for args, kwargs in printed.entries
-        if args and _plain_content(args[0]) == input_text
-    ]
-    assert len(echoes) == 1, "the bracket input must echo exactly once, verbatim"
-    # The rendered echo lines apply no styling to the message body: every
-    # SGR sequence in the echo output sets only the block background.
-    for line in _render_lines(*echoes[0]):
-        for match in re.finditer(r"\x1b\[([0-9;]*)m", line):
-            for param in match.group(1).split(";"):
-                if not param.isdigit():
-                    continue
-                code = int(param)
-                allowed = (
-                    code in (0, 1)  # reset and optional bold label
-                    or 40 <= code <= 47
-                    or 100 <= code <= 107
-                )
-                assert allowed, (
-                    f"markup styled the echo body: SGR {param!r} in {line!r}"
-                )
-    # The literal asterisks survive — markdown was not applied.
-    out = _output(sink)
-    assert "**text**" in out, "markdown was applied to the user echo"
-
-
-# ---------------------------------------------------------------------------
-# AC3 — agent commits carry the agent background, different from the user's
-# ---------------------------------------------------------------------------
-
-
-def _assert_commit_styled(entry_args, entry_kwargs: dict) -> None:
-    """A committed round must render with the AGENT_MSG_STYLE background.
-
-    Accepts the style on the print kwargs or baked into the renderable —
-    both are faithful implementations; what AC 3 pins is that the commit
-    actually renders on the agent background.
-    """
     from spctr.interfaces.repl import AGENT_MSG_STYLE
 
-    agent_bg = _as_style(AGENT_MSG_STYLE).bgcolor
+    agent_bg = _style_bg(AGENT_MSG_STYLE)
     assert agent_bg is not None, "AGENT_MSG_STYLE must carry a background"
-    style_bg = _style_bg(entry_kwargs.get("style"))
-    if style_bg is None:
-        rendered = "".join(_render_lines(entry_args, entry_kwargs))
-        assert _has_background_sgr(rendered), (
-            "committed agent markdown emitted no background styling; "
-            f"expected AGENT_MSG_STYLE={AGENT_MSG_STYLE!r}"
-        )
-        return
-    assert style_bg == agent_bg, (
-        f"commit style {entry_kwargs['style']!r} background != "
-        f"AGENT_MSG_STYLE ({agent_bg!r})"
-    )
 
-
-@pytest.mark.asyncio
-async def test_ac3_r1_final_commit_agent_bg_differs_from_user_bg(monkeypatch) -> None:
-    """AC3-r1: the final-round commit of `**done**` is emitted with the agent
-    background style, which differs from the user echo's module constant."""
-    from spctr.events import AgentTextDelta
-    from spctr.interfaces.repl import (
-        AGENT_MSG_STYLE,
-        USER_MSG_STYLE,
-        render_user_echo,
-    )
-
-    _iface, _sink, printed = await _drive_turn(
+    _iface, sink, printed = await _drive_turn(
         monkeypatch, ["hi"], [AgentTextDelta(text="**done**")]
     )
 
-    # The final-round commit: the last print whose renderable is a
-    # render_markdown value.
-    commit_indexes = [
-        i
-        for i, (args, _k) in enumerate(printed.entries)
-        if args and _is_markdown(args[0])
-    ]
-    assert commit_indexes, "no committed agent round was printed"
-    commit_args, commit_kwargs = printed.entries[commit_indexes[-1]]
+    commits = [(a, k) for a, k in printed.entries if a and _is_markdown(a[0])]
+    assert commits, "the final round must commit its text as Markdown"
+    _final_args, final_kwargs = commits[-1]
+    _assert_commit_bg(final_kwargs, agent_bg)
 
-    # The commit must actually render with a background (either via
-    # print(style=...) or baked into the renderable), and that background
-    # must be AGENT_MSG_STYLE's.
-    agent_bg = _as_style(AGENT_MSG_STYLE).bgcolor
-    assert agent_bg is not None, "AGENT_MSG_STYLE must carry a background"
-    commit_bg = _style_bg(commit_kwargs.get("style"))
-    if commit_bg is None:
-        rendered = "".join(_render_lines(commit_args, commit_kwargs))
-        assert _has_background_sgr(rendered), (
-            "the committed agent markdown emits no background styling; "
-            f"expected AGENT_MSG_STYLE={AGENT_MSG_STYLE!r}"
-        )
-    else:
-        assert commit_bg == agent_bg, (
-            f"commit style {commit_kwargs['style']!r} background != "
-            f"AGENT_MSG_STYLE ({agent_bg!r})"
-        )
-
-    # It differs from the user echo's constant, behaviorally and at the seam.
-    user_bg = _as_style(USER_MSG_STYLE).bgcolor
-    assert user_bg is not None, "USER_MSG_STYLE must carry a background"
-    assert agent_bg != user_bg, (
-        "the agent commit background must differ from the user echo's"
+    # The input area's own background (real session object) exists and differs.
+    input_bg = _default_token_bg(_make_prompt_session_isolated(monkeypatch, tmp_path))
+    assert input_bg, "the prompt session must apply a background to the input area"
+    assert agent_bg != input_bg, (
+        "agent reply background must stay distinguishable from the input-area "
+        f"background ({agent_bg!r} vs {input_bg!r})"
     )
-    echo_bg = _style_bg(render_user_echo("hi").style) or _style_bg(USER_MSG_STYLE)
-    assert echo_bg == user_bg
+
+    # The committed text actually reaches scrollback.
+    assert "done" in _output(sink)
 
 
-@pytest.mark.asyncio
-async def test_ac3_r2_every_committed_round_carries_agent_bg(monkeypatch) -> None:
-    """AC3-r2: a turn with one tool-call round followed by a final round —
-    each committed round (per-tool-call and final) carries the agent
-    background style."""
+async def test_ac3_r1_per_tool_call_round_commits_carry_agent_bg(
+    monkeypatch, tmp_path
+) -> None:
+    """AC3-r1 (per-tool-call rounds): a turn with one tool call commits twice
+    (narration round + final round); every committed print carries
+    AGENT_MSG_STYLE, and that background differs from the input-area one."""
     from spctr.events import (
         AgentDone,
+        AgentTextDelta,
         AgentToolResult,
         AgentToolStart,
-        AgentTextDelta,
     )
     from spctr.interfaces.repl import AGENT_MSG_STYLE
+
+    agent_bg = _style_bg(AGENT_MSG_STYLE)
+    assert agent_bg is not None
 
     _iface, sink, printed = await _drive_turn(
         monkeypatch,
@@ -498,31 +337,16 @@ async def test_ac3_r2_every_committed_round_carries_agent_bg(monkeypatch) -> Non
         ],
     )
 
-    commit_prints = [
-        (args, kwargs)
-        for args, kwargs in printed.entries
-        if args and _is_markdown(args[0])
-    ]
-    assert len(commit_prints) == 2, (
+    commits = [(a, k) for a, k in printed.entries if a and _is_markdown(a[0])]
+    assert len(commits) == 2, (
         "expected two committed rounds (per-tool-call narration + final); "
-        f"found {len(commit_prints)}"
+        f"found {len(commits)}"
     )
-    agent_bg = _as_style(AGENT_MSG_STYLE).bgcolor
-    assert agent_bg is not None
-    for args, kwargs in commit_prints:
-        style_bg = _style_bg(kwargs.get("style"))
-        if style_bg is None:
-            # Style baked into the renderable: check the rendered output.
-            rendered = "".join(_render_lines(args, kwargs))
-            assert _has_background_sgr(rendered), (
-                "a committed round emits no background styling; expected "
-                f"AGENT_MSG_STYLE={AGENT_MSG_STYLE!r}"
-            )
-        else:
-            assert style_bg == agent_bg, (
-                f"committed round style {kwargs['style']!r} background != "
-                f"AGENT_MSG_STYLE ({agent_bg!r})"
-            )
+    for _args, kwargs in commits:
+        _assert_commit_bg(kwargs, agent_bg)
+
+    input_bg = _default_token_bg(_make_prompt_session_isolated(monkeypatch, tmp_path))
+    assert input_bg and agent_bg != input_bg
 
     # Reading order and content preserved: narration, tool line, answer.
     plain = _output(sink)
@@ -531,93 +355,77 @@ async def test_ac3_r2_every_committed_round_carries_agent_bg(monkeypatch) -> Non
 
 
 # ---------------------------------------------------------------------------
-# AC4 — NO_COLOR=1: no background styling on echo or committed reply
+# AC4-r1 — unit: NO_COLOR=1 strips the input-area background and the commit
+#          style lands as None
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_ac4_r1_no_color_emits_no_background_styling(monkeypatch) -> None:
-    """AC4-r1: with NO_COLOR=1, the same submission as AC1-r1 emits no
-    background styling — the echo and the committed reply match today's
-    plain behavior (per the repo's frozen no-forced-wrap AC5 contract,
-    foreground bold/dim elsewhere in the REPL is unchanged today and is
-    not what this criterion pins)."""
-    from spctr.events import AgentTextDelta
-    from spctr.interfaces.repl import render_user_echo
-
+def test_ac4_r1_prompt_session_applies_no_bg_under_no_color(monkeypatch, tmp_path) -> None:
+    """AC4-r1 (input area): with NO_COLOR=1 in the environment, the session
+    built by ``_make_prompt_session`` resolves no background for the default
+    token (nor for the prompt prefix).  Green at base — base has no style —
+    and it discriminates against an implementation that applies
+    PROMPT_INPUT_BG without the ``_no_color()`` gate."""
     monkeypatch.setenv("NO_COLOR", "1")
 
-    # Seam contract: render_user_echo strips the background under NO_COLOR.
-    echo = render_user_echo("hello agent")
-    assert _plain_content(echo) == "hello agent"
-    assert (
-        _style_bg(getattr(echo, "style", None)) is None
-    ), f"NO_COLOR must strip the echo's background; got {echo.style!r}"
+    session = _make_prompt_session_isolated(monkeypatch, tmp_path)
+    assert _default_token_bg(session) == "", (
+        "NO_COLOR must strip the input-area background; the session resolves "
+        f"bgcolor {_default_token_bg(session)!r} for the default token"
+    )
+    assert _session_prompt_attrs_bg(session) == "", (
+        "NO_COLOR must not background the prompt prefix either"
+    )
+
+
+async def test_ac4_r1_commit_print_style_none_under_no_color(monkeypatch) -> None:
+    """AC4-r1 (committed reply): with NO_COLOR=1 the commit print carries
+    ``style=None`` and the reply text still lands plainly.  Green at base —
+    increment 1's ``_commit`` already gates on ``_no_color()`` — and it
+    discriminates against a commit that applies AGENT_MSG_STYLE regardless.
+    The Console must read NO_COLOR at construction (Rich snapshots it in
+    ``Console.__init__``), which the spec's "the ``_no_color()`` gate drives
+    both ... style" requires."""
+    from spctr.events import AgentTextDelta
+
+    monkeypatch.setenv("NO_COLOR", "1")
 
     _iface, sink, printed = await _drive_turn(
         monkeypatch, ["hello agent"], [AgentTextDelta(text="**done**")]
     )
 
-    # The echo prints exactly once, carrying no background anywhere.
-    echo_entries = [
-        (args, kwargs)
-        for args, kwargs in printed.entries
-        if args and _plain_content(args[0]) == "hello agent"
-    ]
-    assert len(echo_entries) == 1, (
-        "the echo must still print exactly once under NO_COLOR"
-    )
-    echo_args, echo_kwargs = echo_entries[0]
-    assert (
-        _style_bg(getattr(echo_args[0], "style", None)) is None
-        and _style_bg(echo_kwargs.get("style")) is None
-    ), "NO_COLOR echo must carry no background style"
-    for line in _render_lines(echo_args, echo_kwargs):
-        assert not _has_background_sgr(line), (
-            f"NO_COLOR echo line carries background SGR: {line!r}"
+    commits = [(a, k) for a, k in printed.entries if a and _is_markdown(a[0])]
+    assert commits, "the committed reply must still print under NO_COLOR"
+    for _args, kwargs in commits:
+        assert kwargs.get("style") is None, (
+            "under NO_COLOR the commit print must carry style=None, got "
+            f"{kwargs.get('style')!r}"
         )
 
-    # The committed reply prints and carries no background anywhere.
-    commit_entries = [
-        (args, kwargs)
-        for args, kwargs in printed.entries
-        if args and _is_markdown(args[0])
-    ]
-    assert commit_entries, "the committed reply must still print under NO_COLOR"
-    for args, kwargs in commit_entries:
-        assert (
-            _style_bg(kwargs.get("style")) is None
-        ), f"NO_COLOR commit must emit no background style; got {kwargs.get('style')!r}"
-        for line in _render_lines(args, kwargs):
-            assert not _has_background_sgr(line), (
-                f"NO_COLOR commit line carries background SGR: {line!r}"
-            )
-
-    # The echo and reply are still present, plainly.
+    # Still rendered, plainly.
     plain = _output(sink)
-    assert "hello agent" in plain
     assert "done" in plain
 
 
 # ---------------------------------------------------------------------------
-# Seam sanity — the two module constants exist, are backgrounds, and differ
+# Increment-2 module surface: the deleted echo leaves no caller, and the
+# prompt-side touch point is singular (spec FR1: "no separate You: echo line
+# is printed anywhere in REPLInterface.run").
 # ---------------------------------------------------------------------------
 
 
-def test_seam_module_style_constants_exist_and_differ() -> None:
-    """Spec Interfaces section: USER_MSG_STYLE and AGENT_MSG_STYLE exist as
-    module-level constants, each parses to a background style, and they
-    differ (FR2, FR4).  The spec fixes the roles, not the values —
-    anything Rich parses as a background is in bounds (the spec's own
-    example `on grey18` does not even parse under Rich 15)."""
-    from spctr.interfaces.repl import AGENT_MSG_STYLE, USER_MSG_STYLE
+async def test_ac1_run_loop_prints_no_you_label(monkeypatch) -> None:
+    """AC1 (support, unit side of r1): a submitted non-slash message produces
+    no printed line beginning with ``You:`` anywhere in the run loop's output,
+    while the turn still runs and commits."""
+    from spctr.events import AgentTextDelta
 
-    user_bg = _as_style(USER_MSG_STYLE).bgcolor
-    agent_bg = _as_style(AGENT_MSG_STYLE).bgcolor
-    assert user_bg is not None, (
-        f"USER_MSG_STYLE {USER_MSG_STYLE!r} must carry a background"
+    _iface, sink, _printed = await _drive_turn(
+        monkeypatch, ["hello agent"], [AgentTextDelta(text="reply body")]
     )
-    assert agent_bg is not None, (
-        f"AGENT_MSG_STYLE {AGENT_MSG_STYLE!r} must carry a background"
+    out = _output(sink)
+    assert not re.search(r"(?m)^You:", out), (
+        "increment 2 prints no separate You: echo line; found one in the run "
+        "loop's output"
     )
-    assert user_bg != agent_bg, "user and agent backgrounds must be distinct"
+    assert "reply body" in out, "the agent turn must still run and commit"
