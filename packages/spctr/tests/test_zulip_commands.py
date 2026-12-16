@@ -271,7 +271,13 @@ async def test_bare_model_lists_without_switching():
     iface, agent = _iface()
     await _send(iface, "!model")
 
-    assert _reply(iface._client) == f"Available models: {AVAILABLE}"
+    # FR 5 (spctr-27): the listing marks the profile in force, here
+    # "default", and {active} names it.
+    marker = _marker(iface._config)
+    listed = ", ".join(
+        f"{name}{marker}" if name == "default" else name for name in PROFILES
+    )
+    assert _reply(iface._client) == f"Available models: {listed} (active: default)"
     assert agent.config.active_model == "default"
     assert iface._active_model_override is None
 
@@ -325,7 +331,9 @@ CUSTOM = {
 def test_defaults_equal_previous_literals():
     config = ZulipConfig(zuliprc="/unused.zuliprc")
     assert config.model_none_message == "No models are configured."
-    assert config.model_list_message == "Available models: {names}"
+    assert config.model_list_message == (
+        "Available models: {names} (active: {active})"
+    )
     assert config.model_unknown_message == (
         "Unknown model '{name}'. Available: {names}"
     )
@@ -348,7 +356,10 @@ async def test_custom_none_message():
 async def test_custom_list_message():
     iface, _ = _custom_iface()
     await _send(iface, "!model")
-    assert _reply(iface._client) == f"LIST<{AVAILABLE}>"
+    # A custom template without {active} still renders, and still marks.
+    assert _reply(iface._client) == (
+        f"LIST<{', '.join(f'{n}{_marker(iface._config)}' if n == 'default' else n for n in PROFILES)}>"
+    )
 
 
 async def test_custom_unknown_message():
@@ -582,4 +593,8 @@ async def test_custom_list_message_marks_active_and_stays_config_driven():
         update={"model_list_message": "MODELS[{names}]"}
     )
     await _send(iface2, "!model")
-    assert _reply(iface2._client) == f"MODELS[{AVAILABLE}]"
+    marked = [
+        f"{name}{_marker(iface2._config)}" if name == "coding" else name
+        for name in PROFILES
+    ]
+    assert _reply(iface2._client) == f"MODELS[{', '.join(marked)}]"

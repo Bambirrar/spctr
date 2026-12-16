@@ -1233,7 +1233,10 @@ async def test_model_bare_via_message_route_dropped_for_non_owner():
     await _settle(edi)
     owner_sends = [s["content"] for s in edi._client.sends[edi_before:]]
     assert len(owner_sends) == 1
-    assert owner_sends[0].startswith("Available models: default, coding")
+    # FR 5 inserts the marker immediately after the ACTIVE name, and this
+    # topic's owner is active from the profile in force (``default``), so the
+    # marker sits inside the fragment this pin used to read marker-free.
+    assert owner_sends[0].startswith("Available models: default ← active, coding")
 
 
 # ---------------------------------------------------------------------------
