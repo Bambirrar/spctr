@@ -656,6 +656,14 @@ class Runtime:
                 )
                 continue
             registered.add(name)
+            # Aliases the tool class declared (e.g. ``bash`` for
+            # ``terminal``) are retired together with the primary name on a
+            # later reload that drops this tool (FR 10 / sr2-215).
+            registered.update(
+                alias
+                for alias, primary in self.registry._aliases.items()
+                if primary == name
+            )
 
         # Retire tools an earlier config declared and this one does not. MCP
         # bridges and auto-injected tools are absent from _config_tool_names,

@@ -236,3 +236,45 @@ def runtime_factory():
             return Runtime(config=config)
 
     return _build
+
+
+TERMINAL = "spctr.tools.builtins.terminal.TerminalTool"
+
+
+class TestBashAliasReload:
+    """FR 10 / sr2-215 AC4: the bash alias follows terminal across reloads."""
+
+    def test_terminal_config_offers_bash_at_startup(self, runtime_factory):
+        """AC4-r1: with terminal in agent.tools, bash is offered too."""
+        runtime = runtime_factory(
+            _make_config([ToolConfig(name="terminal", class_path=TERMINAL)])
+        )
+        names = set(runtime.registry.list_names())
+        assert {"terminal", "bash"} <= names
+
+    def test_reload_removing_terminal_removes_bash(self, runtime_factory):
+        """AC4-r5: a config reload that removes terminal drops bash too."""
+        runtime = runtime_factory(
+            _make_config(
+                [
+                    ToolConfig(name="terminal", class_path=TERMINAL),
+                    ToolConfig(name="file_read", class_path=FILE_READ),
+                ]
+            )
+        )
+        assert {"terminal", "bash", "file_read"} <= set(runtime.registry.list_names())
+
+        applied = runtime.apply_config(_make_config([ToolConfig(name="file_read", class_path=FILE_READ)]))
+        assert "agent.tools" in applied
+        names = set(runtime.registry.list_names())
+        assert "file_read" in names
+        assert "terminal" not in names
+        assert "bash" not in names
+
+    def test_agent_without_terminal_gets_no_bash(self, runtime_factory):
+        """AC4-r3: without terminal in the config, bash is not offered."""
+        runtime = runtime_factory(
+            _make_config([ToolConfig(name="file_read", class_path=FILE_READ)])
+        )
+        assert "bash" not in runtime.registry
+        assert "terminal" not in runtime.registry

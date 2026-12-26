@@ -277,8 +277,9 @@ class TripwireConfig(BaseModel):
   """
 
   enabled: bool = False
-  tools: list[str] = ["terminal"]
-  """Tool names whose calls can be test runs."""
+  tools: list[str] = ["terminal", "bash"]
+  """Tool names whose calls can be test runs (FR 10 / sr2-215: ``bash`` is
+  the ``terminal`` alias, so a failing test run through either name counts)."""
 
   command_argument: str = "command"
   """Tool argument holding the command line."""

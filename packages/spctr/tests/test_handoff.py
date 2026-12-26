@@ -269,7 +269,7 @@ async def test_caller_tool_loop_forwards_target_events_and_returns_envelope(
     assert target.sr2 is not session.sr2
     assert target.history is not session.history
     assert target.registry is not runtime.registry
-    assert target.registry.list_names() == ["terminal", "file_read"]
+    assert target.registry.list_names() == ["terminal", "bash", "file_read"]
     assert target.config.agent.tool_result_max_bytes == 4321
     assert "handoff" not in target.registry.list_names()
     # spctr-47: SR2 owns the transcript verbatim — the target's tool

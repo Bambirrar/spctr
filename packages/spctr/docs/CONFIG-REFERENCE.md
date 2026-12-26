@@ -110,6 +110,9 @@ Built-in tools to register. Each entry:
 | `name` | `class_path` | Config options |
 |--------|-------------|----------------|
 | `terminal` | `spctr.tools.builtins.terminal.TerminalTool` | `timeout` (int, default: 30) |
+  Also offered under the alias `bash` (same description, arguments and
+  callable) whenever `terminal` is configured — see FR 10 / sr2-215. A config
+  that declares its own `bash` tool keeps that one instead of the alias.
 | `file_read` | `spctr.tools.builtins.file_read.FileReadTool` | `max_bytes` (int, default: 1000000) |
 | `file_write` | `spctr.tools.builtins.file_write.FileWriteTool` | none |
 | `edit` | `spctr.tools.builtins.edit.EditTool` | none |
