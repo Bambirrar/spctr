@@ -1073,16 +1073,15 @@ class REPLInterface:
         # transient=True: the scratch frame erases itself on exit.  Combined
         # with the row cap in _frame() that erase is always complete, which is
         # what keeps the streamed (unparsed) copy out of scrollback.
-        # refresh_per_second=1000 (spctr-44): the running-handoff indicator's
-        # elapsed must redraw promptly when a forwarded event arrives.  Rich's
-        # refresh timer skips updates that land less than one interval after
-        # the previous refresh — at the default 4/s a foreign tool event
-        # during a fast-handling consumer could sit un-drawn for 250ms — and
-        # Rich coalesces same-content frames, so the no-handoff case (AC3)
-        # still never repaints.
-        with Live(
-            _frame(), console=self.console, transient=True, refresh_per_second=1000
-        ) as live:
+        # No refresh_per_second override (obsidian-aqj6): spctr-44's 1000 fps
+        # background refresh thread raced Live.stop()'s erase sequence and
+        # intermittently leaked the scratch frame into scrollback (the AC5
+        # guard failed 2/3 batch runs at the merged head; green at the
+        # default 4/s everywhere).  The indicator still redraws promptly —
+        # the handoff-event path below calls live.refresh() synchronously on
+        # the event thread, which is exactly the promptness spctr-44 wanted,
+        # with no background thread racing the erase.
+        with Live(_frame(), console=self.console, transient=True) as live:
             try:
                 async for ev in agent.stream_message(text):
                     if isinstance(ev, AgentHandoffStart):
@@ -1106,9 +1105,12 @@ class REPLInterface:
                         # Re-render on each forwarded foreign event so the
                         # indicator's elapsed time visibly advances during a
                         # long handoff; caller events (frame_id None) render
-                        # as they always did.
+                        # as they always did.  The synchronous refresh keeps
+                        # spctr-44's promptness without the 1000 fps refresh
+                        # thread (obsidian-aqj6).
                         if ev.frame_id is not None:
                             live.update(_frame())
+                            live.refresh()
                     elif isinstance(ev, AgentHandoffEnd):
                         # The indicator leaves the frame before the return
                         # line prints (AC1).
@@ -1131,6 +1133,12 @@ class REPLInterface:
                         # The round is over: its text is the narration that led
                         # to this call, so commit it above the status line.
                         _commit(live)
+                        # Forwarded foreign event during a handoff: redraw the
+                        # indicator synchronously (obsidian-aqj6 — no refresh
+                        # thread to do it for us).
+                        if handoff is not None and ev.frame_id is not None:
+                            live.update(_frame())
+                            live.refresh()
                         input_preview = ""
                         if ev.input:
                             input_preview = f"({str(ev.input)[:60]})"
@@ -1140,6 +1148,9 @@ class REPLInterface:
                             self.console.print(f"[red]✗ {ev.name} failed[/red]")
                         else:
                             self.console.print(f"[green]✓ {ev.name} done[/green]")
+                        if handoff is not None and ev.frame_id is not None:
+                            live.update(_frame())
+                            live.refresh()
                     elif isinstance(ev, AgentDone):
                         total_tool_calls = ev.tool_calls_executed
             except asyncio.CancelledError:
