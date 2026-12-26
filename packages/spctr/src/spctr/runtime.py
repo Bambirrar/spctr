@@ -108,12 +108,16 @@ class Runtime:
         self.config = config
         self.registry = ToolRegistry()
 
-        # Resolve workspace root for confinement (FR1)
+        # Resolve workspace root for confinement (FR1). Multi-root (spc-1200):
+        # a colon-separated SR2_WORKSPACE is passed through verbatim — the
+        # tools' WorkspaceFloor parses it; a single root stays canonicalized.
         self.workspace_root: str | None = None
         workspace_raw = os.environ.get("SR2_WORKSPACE")
         if workspace_raw:
-            from pathlib import Path
-            self.workspace_root = str(Path(workspace_raw).resolve())
+            if ":" in workspace_raw:
+                self.workspace_root = workspace_raw
+            else:
+                self.workspace_root = str(Path(workspace_raw).resolve())
 
         # Names registered from agent.tools, tracked so a later config reload
         # can tell a tool this config dropped from one an MCP server supplied.
@@ -955,7 +959,10 @@ class Runtime:
             from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
 
             self._provenance_store = SQLiteProvenanceStore(
-                db_path=self._provenance_store_path
+                db_path=self._provenance_store_path,
+                # sr2-198: configurable busy timeout; requires a restart for
+                # an already-connected store (no reconnect API).
+                busy_timeout_ms=self.config.pipeline.provenance_busy_timeout_ms,
             )
             await self._provenance_store.connect()
             for session in list(self._sessions):

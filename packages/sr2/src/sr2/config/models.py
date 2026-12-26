@@ -101,6 +101,21 @@ class TransformerConfig(BaseModel):
       raise _ValidatableConfigError("judge_model must be a non-empty model key")
     return self
 
+  @model_validator(mode="after")
+  def _validate_reasoning_retention(self) -> "TransformerConfig":
+    if self.type != "reasoning_retention":
+      return self
+    mode = self.config.get("mode", "strip")
+    if mode not in ("strip", "summarize"):
+      raise _ValidatableConfigError(
+          f"mode must be 'strip' or 'summarize'; got {mode!r}"
+      )
+    for key in ("summary_header", "summarization_prompt"):
+      value = self.config.get(key)
+      if value is not None and (not isinstance(value, str) or not value):
+        raise _ValidatableConfigError(f"{key} must be a non-empty string; got {value!r}")
+    return self
+
 
 class ResolverConfig(BaseModel):
   type: str
@@ -432,6 +447,9 @@ class PipelineConfig(BaseModel):
   llm_timeout_seconds: float | None = None
   circuit_breaker_failure_threshold: int = 3
   circuit_breaker_recovery_timeout: float = 60.0
+  # sr2-198: SQLite provenance store PRAGMA busy_timeout, in milliseconds.
+  # Changing it for an already-connected Runtime store requires a restart.
+  provenance_busy_timeout_ms: int = Field(5000, ge=0)
   degradation: DegradationConfig | None = None
   final_answer: FinalAnswerConfig = FinalAnswerConfig()
   repeat_guard: RepeatGuardConfig = RepeatGuardConfig()

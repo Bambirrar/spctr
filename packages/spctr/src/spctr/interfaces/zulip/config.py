@@ -116,6 +116,8 @@ class ZulipConfig(BaseModel):
         model_unknown_message: ``!model`` reply for an unknown profile;
             ``{name}`` and ``{names}``.
         model_switched_message: ``!model`` reply after a switch; ``{name}``.
+        model_temporary_message: Warning appended for an unsaved switch.
+        model_save_failed_message: Reply when saving the switch fails.
         idle_ttl: Stream mode (spc-1136, FR35): seconds after which the
             interface stops the process with exit 0 when no admitted
             inbound message arrived and no turn ran the whole time (a
@@ -146,6 +148,26 @@ class ZulipConfig(BaseModel):
             scanned to seed an unrecorded topic's owner — the most recent
             bot mention in that window, else ``unowned``. Strict positive
             integer.
+        working_footer: Stream mode (spctr-86): appended to every progress
+            render of the placeholder so a reply in flight visibly reads
+            working; ``{time}`` is the turn's local start time. Empty —
+            the default — appends nothing; the final answer never
+            carries the footer.
+        ended_message: Stream mode (spctr-86): written over the placeholder
+            when the turn ended but the answer went out as new messages
+            (the chunked-fallback path), so the placeholder reads ended
+            instead of looking alive; ``{time}`` is the local time of the
+            write. When the answer replaces the placeholder by edit this
+            template is unused.
+        died_message: Stream mode (spctr-86): written over a placeholder
+            left in flight by a process that exited mid-turn (spctr-86
+            crash reconciliation); ``{time}`` is the recorded turn start.
+        crash_state_path: Stream mode (spctr-86): file recording the
+            placeholder ids of turns currently in flight, so the next
+            startup can mark the ones a dead process left behind.
+            ``None`` — the default — disables crash marking entirely;
+            set a path (for example ``~/.sr2/state/zulip-turns.json``)
+            to enable.
     """
     model_config = ConfigDict(strict=True)
 
@@ -172,6 +194,8 @@ class ZulipConfig(BaseModel):
     tool_result_error_line: str = "✖ `{name}` - `{content}`"
     handoff_start_message: str = "→ {agent} took over ({frame_id})"
     handoff_end_message: str = "← {agent}: {status} in {duration}"
+    # spctr-44: replaces the placeholder text while a handoff runs.
+    handoff_indicator_message: str = "⚙ {agent} running · {tool_count} · {elapsed}"
     stop_handoff_message: str = "⏹ stopped {agent}"
     stop_turn_message: str = "⏹ stopped"
     stop_idle_message: str = "nothing running"
@@ -179,6 +203,8 @@ class ZulipConfig(BaseModel):
     model_list_message: str = "Available models: {names}"
     model_unknown_message: str = "Unknown model '{name}'. Available: {names}"
     model_switched_message: str = "Switched to model '{name}'."
+    model_temporary_message: str = "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
+    model_save_failed_message: str = "Could not save the model selection. Model unchanged."
     # Ephemeral chat instance (spc-1136, FR35/FR36): settable `zulip` block
     # fields, read once at startup (the startup block is pinned for the life
     # of the process) and therefore needing a restart to change. The CLI
@@ -193,6 +219,14 @@ class ZulipConfig(BaseModel):
     # Owner seed (spc-1137, FR 38): the newest messages of an unrecorded
     # topic scanned for the owner's most recent bot mention.
     owner_window: int = 50
+    # Reply state (stream mode, spctr-86): a placeholder always reads
+    # exactly one of working (footer on every progress render), ended
+    # (explicit edit on the fallback path) or died (startup
+    # reconciliation of a dead process's in-flight turns).
+    working_footer: str = ""
+    ended_message: str = "✓ turn ended {time} — reply below"
+    died_message: str = "⚠ turn died around {time} (process exited mid-reply)"
+    crash_state_path: str | None = None
 
     @field_validator("history_restore_limit", "owner_window")
     @classmethod
