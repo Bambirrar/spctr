@@ -386,7 +386,7 @@ Off by default. On a long build the assistant's thinking blocks stay in every su
 - `mode: strip` removes every thinking block from assistant messages; the assistant text and tool calls are unchanged.
 - `mode: summarize` replaces each assistant message's thinking with one user message placed immediately after it — `summary_header`, then an LLM summary of the concatenated thinking, produced by the agent's default model (or the `model` key, which goes through that model's context guard).
 
-Neither mode ever touches tool-call messages, tool results, assistant text or user content. A summary is computed once: the transformer recognises its own `summary_header` output and skips already-summarised messages, so a resumed session rebuilt from history is not re-summarised. On summary failure (call raised, empty text, or a summary not smaller than the thinking) the content is left unchanged and a WARNING names the cause; nothing is retried within the same turn. It composes with the `summarize` compaction transformer — the compactor never inspects thinking blocks.
+Neither mode ever touches tool-call messages, tool results, assistant text or user content. A summary is computed once: the transformer recognises its own `summary_header` output and skips already-summarised messages, so a resumed session rebuilt from history is not re-summarised. On summary failure (call raised, empty text, or a summary not smaller than the thinking) the content is left unchanged and a WARNING names the cause; nothing is retried within the same turn. It composes with the `summarize` compaction transformer — the compactor never edits thinking blocks in place; a fired summary may read thinking text inside the span it compacts.
 
 ```yaml
       transformers:
@@ -1067,29 +1067,6 @@ The `agent` field defaults to the creating agent. The `instruction` field is req
 Same pattern as reminders (spc-176): each interface runs its own engine,
 and each engine's due selection, claim, and recovery only touch rows
 created on its platform.
-
----
-
-## Dispatch section
-
-Settings for the `spctr dispatch` subcommand (headless single-shot runs).
-Top-level section; defaults change nothing.
-
-```yaml
-dispatch:
-  hang_dump_interval_s: 600.0   # default, seconds
-```
-
-### `dispatch.hang_dump_interval_s` (float, default: `600.0`)
-
-Repeating interval, in seconds, of the dispatch hang-dump watchdog
-(spc-1140): while a turn runs, a SIGALRM-driven `faulthandler` dump of
-every Python thread's stack appends to a file next to the dispatch log
-(`<log stem>.hang-dumps`) every this many seconds, so a CPU-bound hang is
-self-diagnosing. Must be greater than 0. The
-`SPCTR_DISPATCH_HANG_DUMP_INTERVAL` environment variable overrides the
-config value when it holds a positive number (test seam, spc-1175); a
-non-numeric or non-positive env value falls back to this field.
 
 ---
 
