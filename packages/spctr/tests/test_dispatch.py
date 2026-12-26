@@ -662,3 +662,47 @@ def test_dispatch_e2e_broken_tool_call_exits_error(tmp_path):
         assert llm_state["calls"] >= 3
     finally:
         server.shutdown()
+
+
+def test_dispatch_e2e_broken_call_signal_survives_exit(tmp_path):
+    """AC5-r5: the signal file exists after dispatch's event loop exits."""
+    signal = tmp_path / "broken-call-signal.json"
+    server, base_url, llm_state = _start_broken_call_fake_llm()
+    try:
+        config = _CONFIG_TEMPLATE + f"""
+hooks:
+  BrokenToolCall:
+    - command: cat > {signal}
+"""
+        home, agents = _write_isolated_home(
+            tmp_path, template=config, base_url=base_url
+        )
+        env = _child_env(home)
+        proc = _run_dispatch_cli(
+            [
+                "--agent", "e2e-dispatch",
+                "--agents-dir", str(agents),
+                "--prompt", "Write a file.",
+                "--timeout", "90",
+            ],
+            env=env,
+            cwd=tmp_path,
+        )
+
+        assert proc.returncode == STATUS_EXIT_CODES["error"], proc.stderr[-2000:]
+        # This assertion is specifically about process exit, not a later flush.
+        assert signal.is_file(), proc.stderr[-2000:]
+        payload = json.loads(signal.read_text(encoding="utf-8"))
+        assert payload["hook_event_name"] == "BrokenToolCall"
+        assert payload["session_id"].startswith("dispatch-e2e-dispatch-")
+        assert payload["agent"] == "e2e-dispatch"
+        assert payload["model"] == LLM_MODEL
+        # The e2e agent config offers no tools (tools: []), so the spec
+        # Interfaces classify the group as tools_off with no tool name.
+        assert payload["group"] == "tools_off"
+        assert payload["tool_name"] is None
+        assert payload["recovered"] is False
+        assert _BROKEN_MARKUP not in signal.read_text(encoding="utf-8")
+        assert llm_state["calls"] >= 3
+    finally:
+        server.shutdown()

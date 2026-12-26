@@ -1063,6 +1063,11 @@ class Runtime:
 
         Safe to call even if initialize() was never called.
         """
+        # sr2-216, FR 11: a dispatch closes its loop immediately after the
+        # turn. Drain only BrokenToolCall chains first, bounded per session by
+        # HOOK_TIMEOUT_S; all other lifecycle hooks remain fire-and-forget.
+        for session in list(self._sessions):
+            await session.drain_broken_tool_call_hooks()
         await self._session_logs.aclose()
         if self._provenance_store is not None:
             close = getattr(self._provenance_store, "close", None)

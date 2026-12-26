@@ -1089,11 +1089,13 @@ hooks:
   Stop:
     - command: gmap hook Stop
       interfaces: [zulip]   # optional: run only on these interfaces
+  BrokenToolCall:
+    - command: gmap hook BrokenToolCall
 ```
 
 ### Event keys
 
-Only the four names in `hooks.EVENTS` are accepted as mapping keys; any
+Only the five names in `hooks.EVENTS` are accepted as mapping keys; any
 other key fails config load with an error naming the offending key.
 
 | Event | Emitted | Fires when |
@@ -1101,6 +1103,7 @@ other key fails config load with an error naming the offending key.
 | `SessionStart` | yes | A session is created (`Runtime.new_session`) |
 | `UserPromptSubmit` | yes | At the top of `Session.stream_message`, before the turn runs |
 | `Stop` | yes | At the `turn.complete` point of a turn |
+| `BrokenToolCall` | yes | Once at the end of a turn with a broken call or stray tag; recovered is false when the turn raised `BrokenToolCallError` |
 | `AskUserQuestion` | no — reserved | Never emitted in this increment; accepted as a key only |
 
 ### Hook entry fields
@@ -1117,6 +1120,12 @@ The payload is Claude-compatible:
 background tasks exist) and `"last_assistant_message": <final assistant text
 or null>`.
 
+`BrokenToolCall` carries `session_id`, `hook_event_name`, `interface`,
+`agent`, `model`, `group`, `tool_name`, `recovered`, and `observed` (a
+one-line sentence built from those fields). It never contains text from the
+broken reply or stray tag. Without a configured command, spctr writes only
+the observation log line.
+
 ### Fire-and-forget semantics
 
 Hooks are fire-and-forget: the turn never waits for the chain, never blocks,
@@ -1125,7 +1134,9 @@ be spawned is logged (logger `spctr.hooks`) and neither the turn, the
 session, nor later entries in the chain are affected — hook failures never
 raise. Each entry has a fixed 10 s timeout (`HOOK_TIMEOUT_S`), not
 configurable in increment 1. Hook output is never fed back into the
-conversation: a hook cannot block, rewrite or inject anything.
+conversation: a hook cannot block, rewrite or inject anything. For
+`BrokenToolCall` only, `Runtime.aclose` waits for pending chains before the
+process exits, bounded by the same 10 s per-entry timeout.
 
 ---
 
