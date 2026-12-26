@@ -20,6 +20,19 @@ class _ValidatableConfigError(ConfigError, ValueError):
 class ToolLoopLimitError(Exception):
     """Raised when the tool iteration limit is exceeded within a single turn."""
 
+
+class BrokenToolCallError(Exception):
+    """sr2-213 (FR 4): the model wrote an unreadable tool call 3 times in a
+    row. Raised by ``turn()``; no part of the broken replies was run or
+    returned as text, and earlier work is kept in history."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The model wrote an unreadable tool call 3 times in a row. "
+            "Nothing from those calls was run. Earlier work is kept; "
+            "send a message to continue."
+        )
+
 # A dict field that Pydantic does not copy — preserves the original object's
 # identity so that callers who mutate the dict after construction see the
 # change at resolve/transform time (hot-reload, AC15).
