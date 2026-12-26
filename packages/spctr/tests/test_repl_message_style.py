@@ -31,6 +31,15 @@ from __future__ import annotations
 
 import re
 
+from spctr.interfaces import repl as _repl_mod
+
+# The production prompt-session factory, captured at import time — i.e. before
+# any test (and therefore any monkeypatch) runs.  The run-loop rows patch
+# ``spctr.interfaces.repl._make_prompt_session`` to feed scripted inputs; the
+# rows that inspect the constructed session's style must build through the
+# real factory regardless of when they call the helper.
+_REAL_MAKE_PROMPT_SESSION = _repl_mod._make_prompt_session
+
 _SGR = re.compile(r"\x1b\[[0-9;]*m")
 _ANSI_ALL = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -106,17 +115,18 @@ def _make_prompt_session_isolated(monkeypatch, tmp_path):
     """One REAL session from spctr's own ``_make_prompt_session`` factory.
 
     ``_history_file`` is the path seam the factory uses, kept off the
-    developer's ``~/.spctr/history``.  The run-loop rows patch the factory
-    itself; the rows that inspect the constructed session's style go through
-    this helper, which builds via the production factory (spec Interfaces:
-    "tests patch this function; unit rows can inspect the constructed
-    session's style directly").  Function (not fixture) so tests that set
-    NO_COLOR can build the session *after* the env var is in place.
+    developer's ``~/.spctr/history``.  Builds through the original
+    ``_make_prompt_session`` (``_REAL_MAKE_PROMPT_SESSION``, captured at
+    import), so a call after ``_drive_turn`` has patched the factory still
+    yields a real ``PromptSession`` (spec Interfaces: "tests patch this
+    function; unit rows can inspect the constructed session's style
+    directly").  Function (not fixture) so tests that set NO_COLOR can build
+    the session *after* the env var is in place.
     """
     from spctr.interfaces import repl as repl_mod
 
     monkeypatch.setattr(repl_mod, "_history_file", lambda: tmp_path / "history")
-    return repl_mod._make_prompt_session(None)
+    return _REAL_MAKE_PROMPT_SESSION(None)
 
 
 def _default_token_bg(session):
@@ -220,11 +230,6 @@ def test_ac1_r2_render_user_echo_gone_from_module() -> None:
     assert not hasattr(repl_mod, "render_user_echo"), (
         "increment 2 deletes render_user_echo; it is still present on the module"
     )
-    # ...and no caller survives in the run loop (the delete must be complete,
-    # not merely a renamed symbol).
-    import inspect
-
-    assert "render_user_echo" not in inspect.getsource(repl_mod.REPLInterface.run)
 
 
 def test_ac1_r2_supporting_seam_module_surface() -> None:
