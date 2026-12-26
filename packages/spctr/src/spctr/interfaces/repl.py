@@ -44,6 +44,7 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.styles import Style
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.segment import Segment
@@ -132,29 +133,18 @@ _COMMANDS = [
 # contract.
 USER_MSG_STYLE = "on grey23"
 AGENT_MSG_STYLE = "on color(235)"
+# The same user grey in prompt_toolkit's own syntax, for the input area
+# (spctr-34): the spec's ``on grey23`` is Rich spelling and prompt_toolkit
+# cannot parse it — ``bg:`` + the nearest hex grey to 256-colour grey23.
+# The default token is keyed as '' (not '.'): the renderer asks the merged
+# style for the *empty* style string for every buffer cell, and a literal
+# '.' key never matches there.
+PROMPT_INPUT_BG = "bg:#656565"
 
 
 def _no_color() -> bool:
     """True when the environment asks for unstyled output (NO_COLOR)."""
     return bool(int(os.environ.get("NO_COLOR", "0")))
-
-
-def render_user_echo(text: str) -> Text:
-    """Markup-safe echo of one submitted user message (spctr-29, FR1/FR3).
-
-    Returns a single Rich ``Text`` — a bold ``You:`` label plus the message
-    body with markup disabled, the same assemble idiom as
-    ``render_replay_items`` — carrying ``USER_MSG_STYLE`` on the Text, so
-    square-bracket tags in what the user typed appear verbatim and can never
-    be styled on or raise a markup error.  Multi-line input stays one block.
-    ``NO_COLOR`` strips the background (the label's bold foreground matches
-    the plain user rows of the replay transcript); the styles Rich emits for
-    them are plain text.
-    """
-    echo = Text.assemble(("You: ", "bold"), (text, ""))
-    if not _no_color():
-        echo.style = USER_MSG_STYLE
-    return echo
 
 
 def render_markdown(text: str, console: Console | None = None) -> Text | Markdown:
@@ -430,6 +420,12 @@ def _make_prompt_session(completer):
         message="> ",
         history=FileHistory(str(_history_file())),
         completer=completer,
+        # The input area IS the persisted user message (spctr-34): the
+        # default token carries the user background, so the prefix, typed
+        # text and continuation lines all sit on it and the submitted line
+        # survives in scrollback exactly once — no separate echo.  NO_COLOR
+        # gets a truly style-free session, not an inert style object.
+        style=None if _no_color() else Style.from_dict({"": PROMPT_INPUT_BG}),
         # Newlines only reach the buffer through the explicit Shift+Enter
         # binding; multiline=True is what lets the buffer hold them at all.
         multiline=True,
@@ -827,9 +823,9 @@ class REPLInterface:
                 if not self._running:
                     break
             else:
-                # Echo the submitted message to scrollback before the turn
-                # runs (spctr-29, FR1): agent output can never land above it.
-                self.console.print(render_user_echo(text))
+                # No echo: the styled prompt_toolkit input line itself is the
+                # persisted user message (spctr-34) — printing one here would
+                # duplicate it.  Agent output lands after it via _run_turn.
                 await self._run_turn(agent, text)
 
         self.console.print("[dim]Bye.[/dim]")
