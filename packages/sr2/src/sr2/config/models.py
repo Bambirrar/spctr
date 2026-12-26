@@ -246,6 +246,13 @@ class RepeatGuardConfig(BaseModel):
   max_identical_calls: int = Field(10, ge=2)
   """Consecutive identical calls that stop the run whatever the results."""
 
+  alternating_window: int = Field(4, ge=0)
+  """sr2-220: how many executed calls back the alternating-window detection
+  looks for a call with the same fingerprint (FR 8 key: tool name plus
+  sorted-key JSON arguments). A call repeating one inside the window runs
+  the same note/warning/stop ladder. 0 disables the new detection; the
+  consecutive detection above is unaffected."""
+
   note: str = DEFAULT_REPEAT_NOTE
   """Replaces the result of a same-result repeat. ``{first_call}``, ``{repeat}``."""
 
