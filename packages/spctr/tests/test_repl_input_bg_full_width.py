@@ -11,7 +11,10 @@ Case table (bead spctr-112, orchestrator-constructed):
              (bg:#656565) from the first keystroke.  journey (pty).
 * r2 | AC2 | submit a multi-line input (Shift+Enter inserts a newline) over a
              PTY, inspecting each input row -> every input row gets the
-             full-width background, not only rows holding text.  journey.
+             full-width background, not only rows holding text.  The scenario
+             is driven by each real newline encoding the REPL maps: Alt+Enter
+             (`\\x1b\\r`), xterm modifyOtherKeys=2 (`\\x1b[27;2;13~`) and
+             kitty/CSI-u (`\\x1b[13;2u`).  journey (pty).
 * r3 | AC3 | in-flight prompt_toolkit redraws while the prompt is active:
              terminal resize, and async output rendered while the prompt is
              active -> the input rows keep the full-width background across
@@ -346,15 +349,33 @@ def test_ac1_r1_every_cell_of_input_row_bg_from_first_keystroke() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ac2_r1_every_multiline_input_row_full_width_bg() -> None:
+@pytest.mark.parametrize(
+    "newline",
+    [
+        pytest.param("\x1b\r", id="alt-enter"),
+        pytest.param("\x1b[27;2;13~", id="shift-enter-xterm-modifyOtherKeys"),
+        pytest.param("\x1b[13;2u", id="shift-enter-kitty-csi-u"),
+    ],
+)
+def test_ac2_r1_every_multiline_input_row_full_width_bg(newline: str) -> None:
     """AC2-r1: a multi-line input (Shift+Enter inserts a newline) over a PTY;
     every input row gets the full-width background, not only rows holding
     text.
 
-    The continuation binding is Alt+Enter (`escape`, `c-m`), which the
-    production key bindings map to "insert newline" — the encoding Shift+Enter
-    reaches a default terminal as.  Both visual rows of the typed block are
-    inspected, row by row, cell by cell out to the terminal width.
+    Each parameter drives the multi-line scenario with one real newline
+    encoding the production REPL maps to "insert newline":
+
+    * Alt+Enter (`escape`, `c-m`) — what most terminals send;
+    * `\\x1b[27;2;13~` (xterm modifyOtherKeys=2) and `\\x1b[13;2u`
+      (kitty / CSI-u keyboard protocol) — the two encodings the production
+      ``_SHIFT_ENTER_SEQUENCES`` in ``spctr.interfaces.repl`` re-points at
+      ``Keys.ControlJ`` so the newline binding can claim them.  Shift+Enter
+      has no encoding of its own in a default terminal (it sends the same
+      "\\r" as Enter), so these modifier-carrying sequences are how a real
+      terminal delivers it.
+
+    Both visual rows of the typed block are inspected, row by row, cell by
+    cell out to the terminal width, for every encoding.
     """
     with _ReplPty() as s:
         s.wait_for(
@@ -366,7 +387,7 @@ def test_ac2_r1_every_multiline_input_row_full_width_bg() -> None:
             lambda: any("first line" in t for _y, t, _b in s.screen_rows()),
             what="the first input line to render",
         )
-        s.send("\x1b\r")  # Alt+Enter -> inserts a newline (Shift+Enter encoding)
+        s.send(newline)  # inserts a newline (Shift+Enter / Alt+Enter encoding)
         s.pump(0.6)
         s.send("second line")
         s.wait_for(
