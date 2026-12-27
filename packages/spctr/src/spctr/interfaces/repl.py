@@ -46,6 +46,7 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout.processors import Processor, Transformation, TransformationInput
 from prompt_toolkit.styles import Style
 from rich.console import Console
 from rich.markdown import Markdown
@@ -415,9 +416,62 @@ def _agent_name(agent: object) -> str:
     return name if isinstance(name, str) and name else "spctr"
 
 
+class _PadInputLineProcessor(Processor):
+    """Pad each buffer line with styled spaces to fill the visual row.
+
+    prompt_toolkit's renderer only paints cells that hold characters; the
+    trailing empty cells of an input row keep the terminal default background.
+    This processor appends a fragment of spaces carrying PROMPT_INPUT_BG so
+    every cell of the input row — text and trailing empties alike — carries
+    the user background, matching the persisted row (spctr-34).
+
+    The padding is computed for the last visual row of the (possibly
+    wrapped) buffer line: each visual row holds ``width - 2`` text cells
+    (2 cells for the prompt/continuation prefix).  One cell is reserved for
+    BufferControl's trailing cursor space, which is re-emitted with the
+    input background so it does not wrap.
+    """
+
+    def __init__(self, style: str) -> None:
+        self.style = style
+
+    def apply_transformation(self, ti: TransformationInput) -> Transformation:
+        fragments = list(ti.fragments)
+        # BufferControl appends a trailing cursor space ('', ' ') to every
+        # line.  Detach it, pad, then re-emit it with the input background.
+        has_cursor_space = (
+            len(fragments) >= 1
+            and fragments[-1][0] == ""
+            and fragments[-1][1] == " "
+        )
+        if has_cursor_space:
+            fragments = fragments[:-1]
+        text_width = sum(len(text) for _style, text in fragments)
+        # Each visual row holds width - 2 text cells (2 for the prefix).
+        row_capacity = ti.width - 2
+        if row_capacity <= 0:
+            if has_cursor_space:
+                fragments.append((self.style, " "))
+            return Transformation(fragments)
+        last_row_used = text_width % row_capacity
+        if last_row_used == 0 and text_width > 0:
+            last_row_used = row_capacity
+        # Reserve one cell for the cursor space so the line never wraps.
+        pad = row_capacity - last_row_used - 1
+        if pad > 0:
+            fragments.append((self.style, " " * pad))
+        if has_cursor_space:
+            fragments.append((self.style, " "))
+        return Transformation(fragments)
+
+
 def _make_prompt_session(completer):
     """Build the PromptSession.  Factored out so tests can monkeypatch it
     without fighting parameterized generic syntax (PromptSession[str])."""
+    no_color = _no_color()
+    input_processors = (
+        [] if no_color else [_PadInputLineProcessor(PROMPT_INPUT_BG)]
+    )
     return PromptSession(
         message="> ",
         history=FileHistory(str(_history_file())),
@@ -427,7 +481,11 @@ def _make_prompt_session(completer):
         # text and continuation lines all sit on it and the submitted line
         # survives in scrollback exactly once — no separate echo.  NO_COLOR
         # gets a truly style-free session, not an inert style object.
-        style=None if _no_color() else Style.from_dict({"": PROMPT_INPUT_BG}),
+        style=None if no_color else Style.from_dict({"": PROMPT_INPUT_BG}),
+        # spctr-112: pad each buffer line with background-styled spaces so
+        # every cell of the input row carries the user background, not just
+        # the cells holding characters.
+        input_processors=input_processors,
         # Newlines only reach the buffer through the explicit Shift+Enter
         # binding; multiline=True is what lets the buffer hold them at all.
         multiline=True,
@@ -832,6 +890,8 @@ class REPLInterface:
 
     async def run(self, agent: "Agent") -> None:
         """Run the interactive REPL loop until quit/EOF."""
+        from prompt_toolkit.patch_stdout import patch_stdout
+
         self._running = True
         self.console.print(
             f"[bold cyan]spctr REPL[/bold cyan] — [bold]{_agent_name(agent)}[/bold]"
@@ -842,39 +902,43 @@ class REPLInterface:
         session = _make_prompt_session(completer)
         self._session = session
 
-        while self._running:
-            # prompt_async is a real coroutine — await it directly so the event
-            # loop stays free and stop() can interrupt between turns.  (Do NOT
-            # wrap in asyncio.to_thread: that would freeze Ctrl-C handling.)
-            try:
-                text = await session.prompt_async()
-            except EOFError:
-                break
-            except KeyboardInterrupt:
-                # Ctrl-C at the prompt only abandons the half-typed input;
-                # /quit or Ctrl-D exits.  (prompt_toolkit consumes Ctrl-C as
-                # a key while prompting, so no SIGINT reaches the loop here.)
-                self.console.print("[dim]^C[/dim]")
-                continue
-
-            if not text or not text.strip():
-                continue
-            stripped = text.strip()
-
-            if stripped.startswith("/"):
-                parts = stripped.split(None, 1)
-                cmd = parts[0].lower()
-                arg = parts[1].strip() if len(parts) > 1 else None
-                await self._handle_command(agent, cmd, arg)
-                if not self._running:
+        # spctr-112 AC3: route stdout/stderr through prompt_toolkit's
+        # patch_stdout so async output printed while the prompt is active
+        # is rendered above the prompt instead of corrupting the input row.
+        with patch_stdout():
+            while self._running:
+                # prompt_async is a real coroutine — await it directly so the event
+                # loop stays free and stop() can interrupt between turns.  (Do NOT
+                # wrap in asyncio.to_thread: that would freeze Ctrl-C handling.)
+                try:
+                    text = await session.prompt_async()
+                except EOFError:
                     break
-            else:
-                # No echo: the styled prompt_toolkit input line itself is the
-                # persisted user message (spctr-34) — printing one here would
-                # duplicate it.  Agent output lands after it via _run_turn.
-                await self._run_turn(agent, text)
+                except KeyboardInterrupt:
+                    # Ctrl-C at the prompt only abandons the half-typed input;
+                    # /quit or Ctrl-D exits.  (prompt_toolkit consumes Ctrl-C as
+                    # a key while prompting, so no SIGINT reaches the loop here.)
+                    self.console.print("[dim]^C[/dim]")
+                    continue
 
-        self.console.print("[dim]Bye.[/dim]")
+                if not text or not text.strip():
+                    continue
+                stripped = text.strip()
+
+                if stripped.startswith("/"):
+                    parts = stripped.split(None, 1)
+                    cmd = parts[0].lower()
+                    arg = parts[1].strip() if len(parts) > 1 else None
+                    await self._handle_command(agent, cmd, arg)
+                    if not self._running:
+                        break
+                else:
+                    # No echo: the styled prompt_toolkit input line itself is the
+                    # persisted user message (spctr-34) — printing one here would
+                    # duplicate it.  Agent output lands after it via _run_turn.
+                    await self._run_turn(agent, text)
+
+            self.console.print("[dim]Bye.[/dim]")
 
     # ------------------------------------------------------------------
     # Cancellable turn
