@@ -37,6 +37,12 @@ class MyTool:
 | `description` | `str` | What the tool does. **Written for the LLM** — this is how the model decides when to call your tool. |
 | `input_schema` | `dict` | JSON Schema describing the tool's parameters. The LLM uses this to construct arguments. |
 
+### Optional class attributes
+
+| Attribute | Type | Purpose |
+|-----------|------|---------|
+| `aliases` | `list[str]` | Extra names the registry offers for this tool, each with the same description, schema and callable (FR 10 / sr2-215: `TerminalTool` declares `aliases = ["bash"]`). Dropping the tool drops its aliases; a config-declared tool with the same name wins over the alias regardless of order. |
+
 ### The `__call__` method
 
 - Must accept keyword arguments matching your `input_schema` properties.
@@ -310,7 +316,7 @@ All built-in tools live in `src/spctr/tools/builtins/`:
 
 | Tool | File | Async? | Highlights |
 |------|------|--------|------------|
-| `terminal` | `terminal.py` | Yes | `asyncio.create_subprocess_shell`, timeout |
+| `terminal` | `terminal.py` | Yes | `asyncio.create_subprocess_shell`, timeout; also offered as the alias `bash` (FR 10 / sr2-215) |
 | `file_read` | `file_read.py` | Yes | `run_in_executor`, max_bytes limit |
 | `file_write` | `file_write.py` | Yes | Creates parent dirs |
 | `edit` | `edit.py` | Yes | String replacement in files |

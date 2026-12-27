@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import json
 import logging
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -17,8 +18,9 @@ from typing import Any, Callable, Literal, TYPE_CHECKING, TypeVar
 
 from ulid import ULID
 
-from sr2.config.models import ConfigError, FinalAnswerConfig, LayerConfig, PipelineConfig, RepeatGuardConfig, ResolverConfig, ToolLoopLimitError, ToolProviderConfig, TransformerConfig, TripwireConfig
+from sr2.config.models import BrokenToolCallError, ConfigError, FinalAnswerConfig, LayerConfig, PipelineConfig, RepeatGuardConfig, ResolverConfig, ToolLoopLimitError, ToolProviderConfig, TransformerConfig, TripwireConfig
 from sr2.degradation.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
+from sr2.tool_call_text import detect_tool_call_text
 from sr2.tripwire import Tripwire
 from sr2.pipeline.provenance import (
     CONVERSATION_LAYERS,
@@ -317,6 +319,11 @@ class _RepeatGuard:
     JSON with sorted keys (FR 8). The same-result test is same content and
     same ``is_error`` against the previous call's *real* result, never the
     note that replaced it (FR 10, 15).
+
+    sr2-220: the guard also keeps a fingerprint history of the last
+    ``alternating_window`` executed calls. A call that is not identical to
+    the previous one but repeats a call inside that window runs the same
+    note / warning / stop ladder; 0 disables that detection.
     """
 
     def __init__(self, config: RepeatGuardConfig) -> None:
@@ -342,6 +349,24 @@ class _RepeatGuard:
         self.same_result_repeats = 0
         """Repeats within the run whose result matched the previous call's."""
 
+        # sr2-220: alternating-window detection. The consecutive comparison
+        # above only sees the previous call, so an A,B,A,B loop resets its
+        # run on every call and never fires; the window closes that hole.
+        self._window: deque[tuple[str, str]] = deque(
+            maxlen=config.alternating_window
+        )
+        """Fingerprints (FR 8 key) of the last N executed calls. ``maxlen=0``
+        (``alternating_window: 0``) disables the detection."""
+
+        self._chains: dict[tuple[str, str], tuple[int, int, tuple[Any, bool]]] = {}
+        """Per-fingerprint same-result chain: (first call number, same-result
+        repeats so far, last real result). The chain persists past the
+        window so the repeat count keeps climbing across the whole turn."""
+
+        self.stop_reason_calls: tuple[int, int] | None = None
+        """(first call, call count) of the last stop this guard emitted, set
+        by whichever ladder fired (consecutive or alternating)."""
+
     def observe(self, block: ToolUseBlock, result: ToolResultBlock) -> dict | None:
         """Number one executed call and classify it.
 
@@ -357,15 +382,31 @@ class _RepeatGuard:
         (``first_call`` / ``same_result_repeats``) breaks when a repeat's
         result differs, so a note always names the first call that returned
         that result (AC5-r1).
+
+        sr2-220: a call that is not identical to the previous one but
+        repeats a call inside the alternating window runs the same ladder
+        through :meth:`_observe_alternating`.
         """
         self.call_count += 1
         key = (block.name, json.dumps(block.input, sort_keys=True))
+        real_result = (result.content, result.is_error)
         identical = key == self._prev_key
-        same_result = identical and (result.content, result.is_error) == self._prev_result
+        same_result = identical and real_result == self._prev_result
         # FR 15: keep the REAL result for the next comparison, before the
         # content below is possibly replaced by the note.
         self._prev_key = key
-        self._prev_result = (result.content, result.is_error)
+        self._prev_result = real_result
+
+        # sr2-220: the per-fingerprint chain advances on every executed call
+        # (consecutive or not), and the window check must see only calls
+        # BEFORE this one — the current fingerprint is appended after it.
+        chain = self._chains.get(key)
+        if chain is not None and chain[2] == real_result:
+            self._chains[key] = (chain[0], chain[1] + 1, real_result)
+        else:
+            self._chains[key] = (self.call_count, 0, real_result)
+        in_window = key in self._window
+        self._window.append(key)
 
         if not identical:
             # FR 14: not identical to the previous executed call — reset both
@@ -374,7 +415,7 @@ class _RepeatGuard:
             self.identical_calls = 1
             self.first_call = self.call_count
             self.same_result_repeats = 0
-            return None
+            return self._observe_alternating(key, in_window, result)
 
         self.identical_calls += 1
         if same_result:
@@ -407,17 +448,61 @@ class _RepeatGuard:
         # except a max_identical_calls stop whose result differs from the
         # previous call's, which passes its real result (FR 13 as amended
         # 2026-10-20, sr2-123).
+        self.stop_reason_calls = (self.run_start, self.identical_calls)
         if not (stop and not same_result):
             result.content = note
         return self._meta("stop")
 
-    def _meta(self, action: str) -> dict:
-        """The repeat_guard event meta (spec spc-959 FR 17)."""
+    def _observe_alternating(
+        self,
+        key: tuple[str, str],
+        in_window: bool,
+        result: ToolResultBlock,
+    ) -> dict | None:
+        """sr2-220: the alternating-window ladder for a call that is not
+        identical to the previous executed call.
+
+        Fires when the call's fingerprint occurs inside the window and the
+        call's real result matches that fingerprint's chain (a ``repeats``
+        count of zero means the chain just restarted on this fingerprint —
+        the real result passes). The note names the chain's first call; the
+        warning is appended on repeat ``notes_before_stop`` and the next
+        repeat stops the run exactly like the consecutive ladder.
+        """
+        if not in_window:
+            return None
+        first_call, repeats, _ = self._chains[key]
+        if repeats < 1:
+            return None
+        note = self._config.note.format(first_call=first_call, repeat=repeats)
+        if repeats == self._config.notes_before_stop:
+            note += self._config.warning.format(repeat=repeats)
+        if repeats > self._config.notes_before_stop:
+            self.stop_reason_calls = (first_call, repeats + 1)
+            result.content = note
+            return self._meta("stop", first_call=first_call, repeats=repeats)
+        result.content = note
+        return self._meta("note", first_call=first_call, repeats=repeats)
+
+    def _meta(
+        self,
+        action: str,
+        first_call: int | None = None,
+        repeats: int | None = None,
+    ) -> dict:
+        """The repeat_guard event meta (spec spc-959 FR 17).
+
+        Without overrides the meta reports the consecutive run's counters;
+        the alternating ladder passes its chain's ``first_call`` and
+        ``repeats`` instead.
+        """
         return {
             "call": self.call_count,
-            "first_call": self.first_call,
+            "first_call": self.first_call if first_call is None else first_call,
             "identical_calls": self.identical_calls,
-            "same_result_repeats": self.same_result_repeats,
+            "same_result_repeats": (
+                self.same_result_repeats if repeats is None else repeats
+            ),
             "action": action,
         }
 
@@ -1603,6 +1688,153 @@ class SR2:
             and not iteration.text.strip()
         )
 
+    # ------------------------------------------------------------------
+    # sr2-213: broken tool-call text detector (spec FR 1-9)
+    # ------------------------------------------------------------------
+
+    def _tool_names(self, request: CompletionRequest) -> list[str]:
+        """Names of the tools offered in ``request`` (FR 2 correction text)."""
+        return [t.name for t in (request.tools or [])]
+
+    def _broken_call_correction(
+        self, request: CompletionRequest, detection
+    ) -> tuple[str, dict]:
+        """Build the correction message and retry-event meta for a broken call.
+
+        Returns ``(correction_text, meta)``. With no tools offered the
+        tools-off wording is used (FR 5); otherwise the correction names
+        every offered tool.
+        """
+        names = self._tool_names(request)
+        if not names:
+            text = (
+                "Your last reply contained a tool call, but tools are no "
+                "longer available and nothing was run. Write your final "
+                "answer now as plain text."
+            )
+            group = "tools_off"
+            tool_name = None
+        else:
+            text = (
+                "Your last reply contained a tool call that could not be "
+                "read, so nothing was run. The tools you can call are: "
+                + ", ".join(names)
+                + ". Make the call again with one of these tools, or give "
+                "your final answer as plain text."
+            )
+            group = detection.group or "unreadable"
+            tool_name = detection.tool_name
+        meta = {
+            "reason": "broken_tool_call",
+            "group": group,
+            "tool_name": tool_name,
+        }
+        return text, meta
+
+    def _warn_broken_call(self, text: str, detection) -> None:
+        """FR 7: one warning log with the first 80 characters after the tag."""
+        idx = detection.index
+        after = text[idx + len("<tool_call>"):] if idx >= 0 else text
+        logger.warning(
+            "broken tool call in model reply (group=%s): %r",
+            detection.group or "unreadable",
+            after[:80],
+        )
+
+    async def _correct_broken_calls(
+        self,
+        request: CompletionRequest,
+        iteration: ToolIterationResult,
+        iteration_seq: int,
+        origin: str,
+        broken_streak: int,
+        guard: "_RepeatGuard | None",
+    ) -> tuple[CompletionRequest, ToolIterationResult, int, list[StreamEvent]]:
+        """sr2-213: correct broken tool-call text replies and retry (FR 1-4, 7-9).
+
+        Detects broken/stray markup in a text-only iteration. On a broken
+        call, appends the broken reply + correction to the request (never
+        queued on the bus or archive — FR 6) and retries without consuming
+        a tool iteration. At most two corrections in a row; a third raises
+        ``BrokenToolCallError`` (FR 4). A stray tag is stripped with one
+        retry event (attempt 0, FR 8). Returns the (possibly new) request,
+        the (possibly retried) iteration, the updated streak, and any
+        retry events to yield.
+        """
+        events: list[StreamEvent] = []
+        while not iteration.had_tool_events:
+            detection = detect_tool_call_text(iteration.text)
+            if detection.verdict == "clean":
+                # A clean reply resets the streak (FR 3).
+                broken_streak = 0
+                break
+            if detection.verdict == "stray":
+                # FR 8: remove the stray tag, keep the rest; one event, no
+                # new request (attempt 0).
+                iteration = replace(
+                    iteration,
+                    text=detection.cleaned,
+                    raw_events=[
+                        StreamEvent(type="text", text=detection.cleaned)
+                        if e.type == "text" else e
+                        for e in iteration.raw_events
+                    ],
+                )
+                self._warn_broken_call(iteration.text, detection)
+                events.append(StreamEvent(
+                    type="retry",
+                    iteration=iteration_seq,
+                    meta={
+                        "reason": "stray_tool_tag",
+                        "attempt": 0,
+                        "group": "stray_tag",
+                        "tool_name": None,
+                    },
+                ))
+                broken_streak = 0
+                break
+            # Broken call.
+            self._warn_broken_call(iteration.text, detection)
+            if broken_streak >= 2:
+                # FR 4: third broken call in a row — end the turn with an
+                # error. No broken text was yielded, archived or queued.
+                raise BrokenToolCallError()
+            broken_streak += 1
+            correction, meta = self._broken_call_correction(request, detection)
+            meta["attempt"] = broken_streak
+            events.append(StreamEvent(
+                type="retry",
+                iteration=iteration_seq,
+                meta=meta,
+            ))
+            # The corrected request is the current request plus the broken
+            # reply as an assistant message plus the correction as a user
+            # message. Neither is queued on the engine bus or the turn
+            # archive, so later turns never see them (FR 6).
+            request = CompletionRequest(
+                system=request.system,
+                messages=list(request.messages)
+                + [
+                    Message(
+                        role="assistant",
+                        content=[TextBlock(text=iteration.text)],
+                    ),
+                    Message(
+                        role="user",
+                        content=[TextBlock(text=correction)],
+                    ),
+                ],
+                tools=request.tools,
+            )
+            # A correction does not consume a tool iteration.
+            iteration = await self._run_tool_iteration(
+                request, iteration_seq, origin, guard=guard
+            )
+        if iteration.had_tool_events:
+            # A structured call in the reply resets the streak (FR 3).
+            broken_streak = 0
+        return request, iteration, broken_streak, events
+
     async def _execute_tools(
         self,
         tool_use_blocks: list[ToolUseBlock],
@@ -1824,9 +2056,63 @@ class SR2:
             forced_request, -1, origin, forced=True
         )
 
+        # sr2-213 (FR 5): when the forced final answer is a broken tool call,
+        # send ONE correction that says tools are no longer available and ask
+        # for a plain-text answer. If that reply is also broken or empty, use
+        # the existing fallback text. This changes the "no retry" rule of
+        # spec spc-959 for this case only.
+        forced_retry_events: list[StreamEvent] = []
+        force_fallback = False
+        if not forced_iteration.had_tool_events:
+            detection = detect_tool_call_text(forced_iteration.text)
+            if detection.verdict == "broken":
+                self._warn_broken_call(forced_iteration.text, detection)
+                forced_retry_events.append(StreamEvent(
+                    type="retry",
+                    iteration=iteration_seq,
+                    meta={
+                        "reason": "broken_tool_call",
+                        "attempt": 1,
+                        "group": "tools_off",
+                        "tool_name": None,
+                    },
+                ))
+                correction = (
+                    "Your last reply contained a tool call, but tools are no "
+                    "longer available and nothing was run. Write your final "
+                    "answer now as plain text."
+                )
+                correction_request = CompletionRequest(
+                    system=forced_request.system,
+                    messages=list(forced_request.messages)
+                    + [
+                        Message(
+                            role="assistant",
+                            content=[TextBlock(text=forced_iteration.text)],
+                        ),
+                        Message(
+                            role="user",
+                            content=[TextBlock(text=correction)],
+                        ),
+                    ],
+                    tools=None,
+                )
+                retry_iteration = await self._run_tool_iteration(
+                    correction_request, -1, origin, forced=True
+                )
+                # If the retry is also broken or empty, use the fallback.
+                if not retry_iteration.had_tool_events:
+                    retry_detection = detect_tool_call_text(retry_iteration.text)
+                    if retry_detection.verdict == "broken":
+                        self._warn_broken_call(retry_iteration.text, retry_detection)
+                        force_fallback = True
+                    elif not retry_iteration.text.strip():
+                        force_fallback = True
+                forced_iteration = retry_iteration
+
         had_tool_call = bool(forced_iteration.tool_use_blocks)
         text = forced_iteration.text
-        fallback_used = had_tool_call or not text.strip()
+        fallback_used = force_fallback or had_tool_call or not text.strip()
         final_text = (
             self._final_answer.fallback.format(reason=reason_text)
             if fallback_used
@@ -1839,7 +2125,7 @@ class SR2:
             text=final_text,
             assistant_content=[final_block],
             usage=forced_iteration.usage,
-            raw_events=[StreamEvent(type="text", text=final_text)],
+            raw_events=forced_retry_events + [StreamEvent(type="text", text=final_text)],
             forced_final_answer=True,
             reason=reason,
             fallback_used=fallback_used,
@@ -2074,11 +2360,17 @@ class SR2:
         repeat_guard_stop: _GuardStop | None = None
         if guard_event is not None and guard_event["action"] == "stop" and guard is not None:
             # FR 11: the guard stopped the run. turn() runs the forced final
-            # answer with reason "repeat" from this trigger.
+            # answer with reason "repeat" from this trigger. sr2-220: an
+            # alternating-window stop names its own chain, not the
+            # consecutive run's counters (the guard records whichever
+            # ladder fired last).
+            first_call, call_count = (
+                guard.stop_reason_calls
+                if guard.stop_reason_calls is not None
+                else (guard.run_start, guard.identical_calls)
+            )
             repeat_guard_stop = _GuardStop(
-                reason_text=_repeat_reason_text(
-                    guard.run_start, guard.identical_calls
-                ),
+                reason_text=_repeat_reason_text(first_call, call_count),
                 meta=guard_event,
             )
 
@@ -2219,6 +2511,11 @@ class SR2:
         # sr2-37: Empty-response retry budget — at most ONE retry per turn.
         empty_retry_used = False
 
+        # sr2-213 (FR 3): consecutive broken-tool-call corrections this turn.
+        # At most two in a row; a non-broken reply resets the count. A
+        # correction does not consume a tool iteration (iteration_seq reused).
+        broken_streak = 0
+
         # sr2-122 (spec spc-959 FR 16): the repeat guard's state is per turn;
         # None when the guard is disabled — results are then never altered (FR 18).
         guard = (
@@ -2233,6 +2530,32 @@ class SR2:
             iteration = await self._run_tool_iteration(
                 current_request, iteration_seq, origin, guard=guard
             )
+
+            # ---------------------------------------------------------------
+            # sr2-213: broken tool-call text detector (FR 1, 8, 9).
+            # When the server returned no structured call but the text holds
+            # an unquoted <tool_call> with call markers, correct and retry.
+            # A stray tag is stripped and the rest of the reply stands.
+            # A reply that also carries a structured call is untouched (FR 9).
+            # ---------------------------------------------------------------
+            if not iteration.had_tool_events and not iteration.forced_final_answer:
+                current_request, iteration, broken_streak, retry_events = (
+                    await self._correct_broken_calls(
+                        current_request,
+                        iteration,
+                        iteration_seq,
+                        origin,
+                        broken_streak,
+                        guard,
+                    )
+                )
+                for event in retry_events:
+                    yield event
+                # A clean or structured reply resets the broken-call streak
+                # (FR 3); the helper already returns the updated streak.
+            elif iteration.had_tool_events:
+                # A structured tool call resets the broken-call streak (FR 3).
+                broken_streak = 0
 
             # ---------------------------------------------------------------
             # sr2-37: Empty-response guard
@@ -2325,6 +2648,8 @@ class SR2:
                 )
                 for event in iteration.raw_events:
                     if event.type == "text" and event.text:
+                        yield event
+                    elif event.type == "retry":
                         yield event
 
                 # FR7: Surface accumulated in-band bus errors before the final end event.

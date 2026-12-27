@@ -43,13 +43,14 @@ EMISSION_SITES: tuple[tuple[str, str, str], ...] = (
     ("runtime.py", "new_session", "SessionStart"),
     ("session.py", "stream_message", "UserPromptSubmit"),
     ("session.py", "stream_message", "Stop"),
+    ("session.py", "stream_message", "BrokenToolCall"),
 )
 
 # Exact per-function call counts: a site moved out of its function or
 # duplicated fails here even before the per-row checks below.
 EXPECTED_COUNTS: dict[tuple[str, str], int] = {
     ("runtime.py", "new_session"): 1,
-    ("session.py", "stream_message"): 2,
+    ("session.py", "stream_message"): 3,
 }
 
 # Non-goal of the increment: reserved, accepted in config, never emitted.
@@ -384,12 +385,12 @@ def test_ac8_r3_imports_and_comments_only_is_not_a_call_site(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# AC9 — exactly the three increment-1 sites; reserved stays reserved
+# AC9 — exactly the four pinned sites; reserved stays reserved
 # ---------------------------------------------------------------------------
 
 
-def test_ac9_r1_exactly_the_three_increment_1_sites():
-    """AC9-r1: exactly three run_hooks call sites exist across the pinned
+def test_ac9_r1_exactly_the_four_pinned_sites():
+    """AC9-r1: exactly four run_hooks call sites exist across the pinned
     modules, matching the (module, function, event) table exactly."""
     triples: list[tuple[str, str, str | None]] = []
     for name in PINNED_MODULES:

@@ -214,7 +214,8 @@ pipeline:
 # stdin. Chains are fire-and-forget: the turn never waits for them and
 # hook output is never fed back into the conversation. Per-entry timeout is
 # a fixed 10 s (HOOK_TIMEOUT_S). Keys must be SessionStart,
-# UserPromptSubmit, Stop, or the reserved (never-emitted) AskUserQuestion.
+# UserPromptSubmit, Stop, BrokenToolCall, or the reserved (never-emitted)
+# AskUserQuestion. BrokenToolCall chains are drained at shutdown.
 # See docs/CONFIG-REFERENCE.md § Hooks.
 # hooks:
 #   SessionStart:
@@ -224,16 +225,9 @@ pipeline:
 #   Stop:
 #     - command: gmap hook Stop
 #       interfaces: [zulip]   # optional: run only on these interfaces
-
-# Dispatch watchdog (spctr dispatch, spc-1140/spc-1175) — see
-# docs/CONFIG-REFERENCE.md § Dispatch. While a turn runs, a repeating
-# faulthandler dump of every Python thread appends to a file next to the
-# dispatch log every hang_dump_interval_s seconds, so a CPU-bound hang is
-# self-diagnosing. The SPCTR_DISPATCH_HANG_DUMP_INTERVAL env var overrides
-# it when set to a positive number (test seam); invalid env values fall
-# back to this field. Must be greater than 0.
-# dispatch:
-#   hang_dump_interval_s: 600.0   # seconds
+#   BrokenToolCall:
+#     - command: gmap hook BrokenToolCall
+#       # JSON contains identity/classification fields only, never reply text.
 
 # Zulip interface (--interface zulip) — see docs/CONFIG-REFERENCE.md
 # zulip:

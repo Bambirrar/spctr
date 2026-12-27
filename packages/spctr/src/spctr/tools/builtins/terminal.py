@@ -18,6 +18,11 @@ class TerminalTool:
     """
 
     name = "terminal"
+    # sr2-215 FR 10: ``bash`` is offered alongside ``terminal`` with the same
+    # description, arguments and callable, so a model that reaches for the
+    # familiar name still gets a working call. The config may declare its own
+    # ``bash`` tool, which then wins over this alias.
+    aliases = ["bash"]
     description = "Run a shell command and return its output (stdout and stderr combined)."
     input_schema = {
         "type": "object",

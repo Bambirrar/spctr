@@ -656,6 +656,14 @@ class Runtime:
                 )
                 continue
             registered.add(name)
+            # Aliases the tool class declared (e.g. ``bash`` for
+            # ``terminal``) are retired together with the primary name on a
+            # later reload that drops this tool (FR 10 / sr2-215).
+            registered.update(
+                alias
+                for alias, primary in self.registry._aliases.items()
+                if primary == name
+            )
 
         # Retire tools an earlier config declared and this one does not. MCP
         # bridges and auto-injected tools are absent from _config_tool_names,
@@ -1055,6 +1063,11 @@ class Runtime:
 
         Safe to call even if initialize() was never called.
         """
+        # sr2-216, FR 11: a dispatch closes its loop immediately after the
+        # turn. Drain only BrokenToolCall chains first, bounded per session by
+        # HOOK_TIMEOUT_S; all other lifecycle hooks remain fire-and-forget.
+        for session in list(self._sessions):
+            await session.drain_broken_tool_call_hooks()
         await self._session_logs.aclose()
         if self._provenance_store is not None:
             close = getattr(self._provenance_store, "close", None)

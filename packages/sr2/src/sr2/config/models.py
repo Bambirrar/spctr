@@ -20,6 +20,19 @@ class _ValidatableConfigError(ConfigError, ValueError):
 class ToolLoopLimitError(Exception):
     """Raised when the tool iteration limit is exceeded within a single turn."""
 
+
+class BrokenToolCallError(Exception):
+    """sr2-213 (FR 4): the model wrote an unreadable tool call 3 times in a
+    row. Raised by ``turn()``; no part of the broken replies was run or
+    returned as text, and earlier work is kept in history."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The model wrote an unreadable tool call 3 times in a row. "
+            "Nothing from those calls was run. Earlier work is kept; "
+            "send a message to continue."
+        )
+
 # A dict field that Pydantic does not copy — preserves the original object's
 # identity so that callers who mutate the dict after construction see the
 # change at resolve/transform time (hot-reload, AC15).
@@ -233,6 +246,13 @@ class RepeatGuardConfig(BaseModel):
   max_identical_calls: int = Field(10, ge=2)
   """Consecutive identical calls that stop the run whatever the results."""
 
+  alternating_window: int = Field(4, ge=0)
+  """sr2-220: how many executed calls back the alternating-window detection
+  looks for a call with the same fingerprint (FR 8 key: tool name plus
+  sorted-key JSON arguments). A call repeating one inside the window runs
+  the same note/warning/stop ladder. 0 disables the new detection; the
+  consecutive detection above is unaffected."""
+
   note: str = DEFAULT_REPEAT_NOTE
   """Replaces the result of a same-result repeat. ``{first_call}``, ``{repeat}``."""
 
@@ -277,8 +297,9 @@ class TripwireConfig(BaseModel):
   """
 
   enabled: bool = False
-  tools: list[str] = ["terminal"]
-  """Tool names whose calls can be test runs."""
+  tools: list[str] = ["terminal", "bash"]
+  """Tool names whose calls can be test runs (FR 10 / sr2-215: ``bash`` is
+  the ``terminal`` alias, so a failing test run through either name counts)."""
 
   command_argument: str = "command"
   """Tool argument holding the command line."""

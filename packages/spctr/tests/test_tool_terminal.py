@@ -46,6 +46,60 @@ def test_terminal_registers_via_class_path() -> None:
 
 
 # ---------------------------------------------------------------------------
+# bash alias (FR 10 / sr2-215, AC4)
+# ---------------------------------------------------------------------------
+
+def test_terminal_declares_bash_alias() -> None:
+    from spctr.tools.builtins.terminal import TerminalTool
+
+    assert TerminalTool.aliases == ["bash"]
+
+
+def test_terminal_registers_bash_alias_via_class_path() -> None:
+    """AC4-r1: with terminal configured, the registry offers both names."""
+    reg = ToolRegistry()
+    reg.register_from_class_path("spctr.tools.builtins.terminal.TerminalTool")
+    assert set(reg.list_names()) == {"terminal", "bash"}
+
+    defs = {d.name: d for d in reg.to_sr2_definitions()}
+    assert defs["bash"].description == defs["terminal"].description
+    assert defs["bash"].input_schema == defs["terminal"].input_schema
+
+
+@pytest.mark.asyncio
+async def test_bash_alias_runs_same_command_as_terminal(tmp_path) -> None:
+    """AC4-r2: a bash call runs in the same folder with the same time limit
+    as terminal — both names share one callable and one configuration."""
+    from spctr.tools.builtins.terminal import TerminalTool
+
+    reg = ToolRegistry()
+    reg.register_from_class_path(
+        "spctr.tools.builtins.terminal.TerminalTool",
+        {"timeout": 5, "workspace_root": str(tmp_path)},
+    )
+    # Same cwd and output through either name.
+    out_terminal = await reg.execute("terminal", {"command": "pwd"})
+    out_bash = await reg.execute("bash", {"command": "pwd"})
+    assert out_terminal.strip() == str(tmp_path)
+    assert out_bash.strip() == str(tmp_path)
+    # Same time limit: a slow command times out identically through bash.
+    with pytest.raises(TimeoutError):
+        await reg.execute("bash", {"command": "sleep 30"})
+
+
+@pytest.mark.asyncio
+async def test_bash_alias_not_offered_without_terminal() -> None:
+    """AC4-r3: an agent without terminal gets no bash — registering some
+    other tool must not produce the alias."""
+    from spctr.tools.builtins.file_read import FileReadTool
+
+    reg = ToolRegistry()
+    reg.register_from_class_path("spctr.tools.builtins.file_read.FileReadTool")
+    assert "bash" not in reg
+    assert "terminal" not in reg
+
+
+# ---------------------------------------------------------------------------
 # Successful execution
 # ---------------------------------------------------------------------------
 

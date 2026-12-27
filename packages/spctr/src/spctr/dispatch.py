@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import faulthandler
 import io
 import json
 import logging
@@ -74,84 +73,6 @@ STATUS_EXIT_CODES = {
     "error": 5,
     "cancelled": 6,
 }
-
-# spc-1140: while a turn runs, a SIGALRM-repeating faulthandler dump keeps
-# writing full per-thread Python stacks into a file next to the dispatch
-# log, so the next CPU-bound hang is self-diagnosing without ptrace/py-spy.
-# The repeating interval is a SpctrConfig field (spc-1175, dispatch.
-# hang_dump_interval_s); this env seam stays for tests and emergency
-# overrides: env wins when set to a positive number, otherwise the config
-# value is used.
-_HANG_DUMP_INTERVAL_ENV = "SPCTR_DISPATCH_HANG_DUMP_INTERVAL"
-_HANG_DUMP_SUFFIX = ".hang-dumps"
-
-
-def _hang_dump_interval(config_interval: float) -> float:
-    """Repeating-dump interval: env override wins, config value otherwise.
-
-    ``config_interval`` comes from ``SpctrConfig.dispatch.
-    hang_dump_interval_s`` (the deployment default). A non-numeric or
-    non-positive env value falls back to the config value rather than
-    crashing the dispatch before the turn starts.
-    """
-    raw = os.environ.get(_HANG_DUMP_INTERVAL_ENV)
-    if raw is None:
-        return config_interval
-    try:
-        value = float(raw)
-    except ValueError:
-        return config_interval
-    return value if value > 0 else config_interval
-
-
-def _hang_dump_file() -> Path:
-    """Dump destination: ``<dispatch log dir>/<log stem>.hang-dumps``."""
-    log = _dispatch_log_file()
-    return log.with_name(log.stem + _HANG_DUMP_SUFFIX)
-
-
-# The dump file stays open for the process lifetime: faulthandler writes
-# to it from the signal, and a closed handle means silent no dumps.
-_hang_dump_handle = None
-
-
-def arm_hang_dump(interval_s: float) -> bool:
-    """Arm the repeating per-thread stack dump for the process lifetime.
-
-    ``interval_s`` is the effective repeating interval, resolved by the
-    caller from config plus the env seam (see ``_hang_dump_interval``).
-    Returns True when armed. Fails quiet (returns False) where SIGALRM is
-    unavailable or the dump file cannot be created — the turn must still
-    run, self-diagnosis just cannot.
-    """
-    global _hang_dump_handle
-    try:
-        file = _hang_dump_file()
-        file.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(file, "a", encoding="utf-8")
-        faulthandler.dump_traceback_later(interval_s, file=handle, repeat=True)
-        _hang_dump_handle = handle
-        return True
-    except Exception:
-        logger.exception("dispatch: could not arm the hang dump watchdog")
-        return False
-
-
-def cancel_hang_dump() -> None:
-    """Stop the repeating dump (and close the dump file); quiet no-op if
-    it was never armed."""
-    global _hang_dump_handle
-    try:
-        faulthandler.cancel_dump_traceback_later()
-    except Exception:
-        logger.exception("dispatch: could not cancel the hang dump watchdog")
-    if _hang_dump_handle is not None:
-        try:
-            _hang_dump_handle.close()
-        except OSError:
-            pass
-        _hang_dump_handle = None
-
 
 def _thread_cpu_snapshots() -> dict[str, tuple[int, int]]:
     """Per-thread (utime, stime) clock ticks from /proc/self/task.
@@ -442,16 +363,6 @@ def run_dispatch(argv: list[str]) -> int:
     agent_name = config.agent.name
     session_id = args.session_id or f"dispatch-{agent_name}-{int(time.time())}"
 
-    # spc-1140: arm before asyncio.run — the turn is the only code that
-    # must be diagnosable while running, and run_dispatch returns after the
-    # turn ends. The CLI exits via os._exit (spc-1112), so interpreter
-    # teardown will NOT cancel the dump for us: the cancel below is the
-    # only thing that stops it. spc-1175: the repeating interval comes
-    # from the loaded config (dispatch.hang_dump_interval_s) with the
-    # env seam on top.
-    arm_hang_dump(
-        _hang_dump_interval(config.dispatch.hang_dump_interval_s)
-    )
     try:
         envelope = asyncio.run(_dispatch_async(
             config, agent_name, prompt, session_id, args.timeout
@@ -468,8 +379,6 @@ def run_dispatch(argv: list[str]) -> int:
             duration_s=0.0,
             message="",
         )
-    finally:
-        cancel_hang_dump()
 
     payload = envelope.to_json()
     if args.out:

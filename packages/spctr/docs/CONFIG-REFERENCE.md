@@ -110,6 +110,9 @@ Built-in tools to register. Each entry:
 | `name` | `class_path` | Config options |
 |--------|-------------|----------------|
 | `terminal` | `spctr.tools.builtins.terminal.TerminalTool` | `timeout` (int, default: 30) |
+  Also offered under the alias `bash` (same description, arguments and
+  callable) whenever `terminal` is configured — see FR 10 / sr2-215. A config
+  that declares its own `bash` tool keeps that one instead of the alias.
 | `file_read` | `spctr.tools.builtins.file_read.FileReadTool` | `max_bytes` (int, default: 1000000) |
 | `file_write` | `spctr.tools.builtins.file_write.FileWriteTool` | none |
 | `edit` | `spctr.tools.builtins.edit.EditTool` | none |
@@ -1070,29 +1073,6 @@ created on its platform.
 
 ---
 
-## Dispatch section
-
-Settings for the `spctr dispatch` subcommand (headless single-shot runs).
-Top-level section; defaults change nothing.
-
-```yaml
-dispatch:
-  hang_dump_interval_s: 600.0   # default, seconds
-```
-
-### `dispatch.hang_dump_interval_s` (float, default: `600.0`)
-
-Repeating interval, in seconds, of the dispatch hang-dump watchdog
-(spc-1140): while a turn runs, a SIGALRM-driven `faulthandler` dump of
-every Python thread's stack appends to a file next to the dispatch log
-(`<log stem>.hang-dumps`) every this many seconds, so a CPU-bound hang is
-self-diagnosing. Must be greater than 0. The
-`SPCTR_DISPATCH_HANG_DUMP_INTERVAL` environment variable overrides the
-config value when it holds a positive number (test seam, spc-1175); a
-non-numeric or non-positive env value falls back to this field.
-
----
-
 ## Hooks
 
 Top-level `hooks` maps a lifecycle event name to an ordered list of hook
@@ -1109,11 +1089,13 @@ hooks:
   Stop:
     - command: gmap hook Stop
       interfaces: [zulip]   # optional: run only on these interfaces
+  BrokenToolCall:
+    - command: gmap hook BrokenToolCall
 ```
 
 ### Event keys
 
-Only the four names in `hooks.EVENTS` are accepted as mapping keys; any
+Only the five names in `hooks.EVENTS` are accepted as mapping keys; any
 other key fails config load with an error naming the offending key.
 
 | Event | Emitted | Fires when |
@@ -1121,6 +1103,7 @@ other key fails config load with an error naming the offending key.
 | `SessionStart` | yes | A session is created (`Runtime.new_session`) |
 | `UserPromptSubmit` | yes | At the top of `Session.stream_message`, before the turn runs |
 | `Stop` | yes | At the `turn.complete` point of a turn |
+| `BrokenToolCall` | yes | Once at the end of a turn with a broken call or stray tag; recovered is false when the turn raised `BrokenToolCallError` |
 | `AskUserQuestion` | no — reserved | Never emitted in this increment; accepted as a key only |
 
 ### Hook entry fields
@@ -1137,6 +1120,12 @@ The payload is Claude-compatible:
 background tasks exist) and `"last_assistant_message": <final assistant text
 or null>`.
 
+`BrokenToolCall` carries `session_id`, `hook_event_name`, `interface`,
+`agent`, `model`, `group`, `tool_name`, `recovered`, and `observed` (a
+one-line sentence built from those fields). It never contains text from the
+broken reply or stray tag. Without a configured command, spctr writes only
+the observation log line.
+
 ### Fire-and-forget semantics
 
 Hooks are fire-and-forget: the turn never waits for the chain, never blocks,
@@ -1145,7 +1134,9 @@ be spawned is logged (logger `spctr.hooks`) and neither the turn, the
 session, nor later entries in the chain are affected — hook failures never
 raise. Each entry has a fixed 10 s timeout (`HOOK_TIMEOUT_S`), not
 configurable in increment 1. Hook output is never fed back into the
-conversation: a hook cannot block, rewrite or inject anything.
+conversation: a hook cannot block, rewrite or inject anything. For
+`BrokenToolCall` only, `Runtime.aclose` waits for pending chains before the
+process exits, bounded by the same 10 s per-entry timeout.
 
 ---
 

@@ -24,15 +24,16 @@ if TYPE_CHECKING:
     from sr2.pipeline.tracing import Tracer
     from sr2.protocols.llm import LLMCallable
 
-from sr2.config.models import ToolLoopLimitError
+from sr2.config.models import BrokenToolCallError, ToolLoopLimitError
 from sr2.models import ContentBlock, Message, TextBlock, ToolResultBlock, ToolUseBlock
 from sr2.orchestrator import LoadResult, SR2
 from sr2.pipeline.events import Event, EventPhase
 from sr2.pipeline.token_counting import CharacterTokenCounter
+from sr2.tool_call_text import detect_tool_call_text
 
 from spctr.config import SpctrConfig
 from spctr.core import RunContext, TurnResult
-from spctr.hooks import run_hooks
+from spctr.hooks import HOOK_TIMEOUT_S, run_hooks
 from spctr.events import (
     AgentDone,
     AgentEvent,
@@ -52,6 +53,63 @@ logger = logging.getLogger(__name__)
 
 def _ms_since(started: float) -> float:
     return round((time.monotonic() - started) * 1000, 3)
+
+
+class _BrokenCallObserver:
+    """Classify model text without retaining it in a turn's signal state."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._current: list[dict[str, Any]] | None = None
+        self._retry_observations: list[dict[str, Any]] = []
+
+    async def complete(self, request: Any) -> Any:
+        return await self._inner.complete(request)
+
+    def observe_turn(self, observations: list[dict[str, Any]]) -> None:
+        self._current = observations
+        self._retry_observations = []
+
+    def observe_retry(self, meta: dict[str, Any]) -> None:
+        self._retry_observations.append(
+            {"group": meta.get("group"), "tool_name": meta.get("tool_name")}
+        )
+
+    async def stream(self, request: Any) -> AsyncIterator[Any]:
+        text_parts: list[str] = []
+        has_tool_events = False
+        async for event in self._inner.stream(request):
+            if event.type == "text" and event.text:
+                text_parts.append(event.text)
+            elif event.type in {"tool_use", "tool_use_emitted"}:
+                has_tool_events = True
+            yield event
+        # A reply that also carries a structured call is not corrected by
+        # SR2 (FR 9): only classify text-only iterations, mirroring the
+        # orchestrator's `not iteration.had_tool_events` gate.
+        if has_tool_events:
+            return
+        detection = detect_tool_call_text("".join(text_parts))
+        if detection.verdict not in {"broken", "stray"}:
+            return
+        if detection.verdict == "stray":
+            # FR 8: SR2 strips the stray tag and yields exactly one retry
+            # event, meta reason stray_tool_tag, group stray_tag, and no
+            # new request (attempt 0). That event alone carries the signal;
+            # recording the iteration again would double-count it, and
+            # forcing tools_off here would misreport a stray tag when the
+            # request offered no tools. Trust the retry meta instead.
+            return
+        if not request.tools:
+            # SR2 uses tools_off when no tools were offered. The request's
+            # tool list distinguishes that case from an unreadable call
+            # without inspecting reply contents here.
+            group, tool_name = "tools_off", None
+        else:
+            group = detection.group or "unreadable"
+            tool_name = detection.tool_name
+        if self._current is not None:
+            self._current.append({"group": group, "tool_name": tool_name})
 
 
 @dataclass
@@ -146,6 +204,9 @@ class Session:
         # Fire-and-forget hook tasks (spc-1181); strong refs so the scheduled
         # run_hooks tasks are not garbage-collected mid-flight.
         self._hook_tasks: set[asyncio.Task] = set()
+        # BrokenToolCall tasks are drained by Runtime.aclose before an exiting
+        # process can cancel them (sr2-216, FR 11).
+        self._broken_tool_call_tasks: set[asyncio.Task] = set()
 
         # Build the run_context_provider callback that reads self._run_context
         # at resolve time (not at construction time).  SR2 stores the callable
@@ -192,7 +253,7 @@ class Session:
         if hasattr(self._llm, "retarget"):
             live = self._llm
             llm = RetryingLLM(llm, lambda: live.model_config)
-        return SR2(
+        sr2 = SR2(
             pipeline_config=self.config.pipeline,
             llm={"default": llm},
             token_counter=CharacterTokenCounter(),
@@ -208,6 +269,15 @@ class Session:
             provenance_store=self._provenance_store,
             memory_store=self._memory_store,
         )
+        # sr2-216: observe the final reply too. SR2 raises on the third broken
+        # call before forwarding earlier retry events; this observer retains
+        # typed classifications only, never the classified text. A rebuild
+        # (config reload) constructs a fresh SR2, so the observer must be
+        # re-wrapped here — otherwise the rebuilt SR2 streams through the
+        # unobserved inner LLM and a mid-session rebuild loses the signal.
+        self._broken_call_observer = _BrokenCallObserver(sr2._llm)
+        sr2._llm = self._broken_call_observer
+        return sr2
 
     def attach_provenance_store(self, store: "ProvenanceStore") -> None:
         """Attach the Runtime's store when initialization finishes."""
@@ -558,17 +628,28 @@ class Session:
             # cover that: another call's body reset can run mid-turn).
             turn_stop_text: list[str] = []
             self._stop_text_acc = turn_stop_text  # reset per turn
+            # sr2-216: retain only typed retry metadata for this turn. The
+            # list belongs to this generator frame, just like turn_stop_text,
+            # so concurrent turns cannot share a signal or its classification.
+            broken_tool_calls: list[dict[str, Any]] = []
+            turn_completed = False
+            turn_cancelled = False
+            turn_error: Exception | None = None
             try:
-                async for ev in self._stream_turn(text, images=images):
+                async for ev in self._stream_turn(
+                    text, images=images, broken_tool_calls=broken_tool_calls
+                ):
                     if isinstance(ev, AgentDone):
                         tool_calls = ev.tool_calls_executed
                     elif isinstance(ev, AgentTextDelta):
                         turn_stop_text.append(ev.text)
                     yield ev
             except asyncio.CancelledError:
+                turn_cancelled = True
                 self._log_event("turn.cancel", {"duration_ms": _ms_since(started)})
                 raise
             except Exception as exc:
+                turn_error = exc
                 self._log_event(
                     "turn.error",
                     {
@@ -582,6 +663,7 @@ class Session:
                 "turn.complete",
                 {"duration_ms": _ms_since(started), "tool_calls": tool_calls},
             )
+            turn_completed = True
             # Stop hook (spc-1181, FR 4/FR 5): fire-and-forget at the
             # turn.complete anchor only — error and cancel paths re-raise
             # before reaching it, so a failed turn schedules no Stop chain.
@@ -616,18 +698,109 @@ class Session:
                 self._hook_tasks.add(task)
                 task.add_done_callback(self._hook_tasks.discard)
         finally:
+            # BrokenToolCall (sr2-216, FR 11): exactly one signal per turn
+            # with a broken call or stray tag, on completion and on the
+            # BrokenToolCallError path. No reply text enters this metadata.
+            # Cancellation is deliberately excluded: an interrupted turn is
+            # not a completed interaction. Other errors are not recoveries.
+            broken_hooks = self.config.hooks.get("BrokenToolCall")
+            if broken_tool_calls and not turn_cancelled:
+                last = broken_tool_calls[-1]
+                recovered = turn_completed
+                interface = self._run_context.interface if self._run_context else None
+                agent = self.config.agent.name
+                model = self.config.active_model_config.model
+                group = last.get("group") or "unreadable"
+                tool_name = last.get("tool_name")
+                tool = f", tool {tool_name}" if tool_name else ""
+                outcome = "recovered" if recovered else "not recovered"
+                observed = (
+                    f"Broken tool call in session {self.frame_id} "
+                    f"(agent {agent}, model {model}, group {group}{tool}, "
+                    f"{outcome})."
+                )
+                logger.info(
+                    "BrokenToolCall signal: session=%s agent=%s model=%s "
+                    "group=%s tool_name=%s recovered=%s",
+                    self.frame_id,
+                    agent,
+                    model,
+                    group,
+                    tool_name,
+                    recovered,
+                )
+                if broken_hooks:
+                    task = asyncio.create_task(
+                        run_hooks(
+                            broken_hooks,
+                            "BrokenToolCall",
+                            {
+                                "session_id": self.frame_id,
+                                "hook_event_name": "BrokenToolCall",
+                                "interface": interface,
+                                "agent": agent,
+                                "model": model,
+                                "group": group,
+                                "tool_name": tool_name,
+                                "recovered": recovered,
+                                "observed": observed,
+                            },
+                            interface,
+                        )
+                    )
+                    self._hook_tasks.add(task)
+                    self._broken_tool_call_tasks.add(task)
+                    task.add_done_callback(self._hook_tasks.discard)
+                    task.add_done_callback(self._broken_tool_call_tasks.discard)
             current_session_id.set(previous_session_id)
             current_interface.set(previous_interface)
             self._turns_in_flight -= 1
             if self._close_requested and self._turns_in_flight == 0:
                 self._close_log_now()
 
+    async def drain_broken_tool_call_hooks(self) -> None:
+        """Finish this session's BrokenToolCall chains, bounded by hook timeout.
+
+        Other lifecycle hooks remain fire-and-forget. A timeout cancels only
+        the pending signal tasks; run_hooks has already logged command
+        failures and timeouts without raising them.
+
+        The drain bound is strictly larger than HOOK_TIMEOUT_S so that
+        run_hooks' own per-entry wait_for (same HOOK_TIMEOUT_S) always
+        fires first and emits its "timed out after" log line (AC5-r2)
+        before this drain cancels the task. Equal bounds race: the drain's
+        cancellation typically wins and the timeout log never appears.
+        """
+        tasks = list(self._broken_tool_call_tasks)
+        if not tasks:
+            return
+        # run_hooks runs one entry per wait_for(HOOK_TIMEOUT_S); allow one
+        # full entry plus a grace margin for process-group kill and reap.
+        done, pending = await asyncio.wait(
+            tasks, timeout=2 * HOOK_TIMEOUT_S + 1.0
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Done callbacks may not have run yet; discard explicitly so aclose
+        # cannot retain completed tasks.
+        self._broken_tool_call_tasks.difference_update(done | pending)
+
     async def _stream_turn(
-        self, text: str, images: list[ContentBlock] | None = None
+        self,
+        text: str,
+        images: list[ContentBlock] | None = None,
+        broken_tool_calls: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Stream agent events for a user message, serialized by _lock."""
         async with self._lock:
             self._refresh_sr2_if_stale()
+            if broken_tool_calls is not None:
+                # Bind AFTER any deferred rebuild: _refresh_sr2_if_stale may
+                # replace self._broken_call_observer with a fresh wrapper,
+                # and only the current wrapper receives this turn's list.
+                self._broken_call_observer.observe_turn(broken_tool_calls)
             if self._reset_pending:
                 # spctr-47: new_session() rewinds the frame's archive on the
                 # first turn — the session_rewind entry persists the reset so
@@ -665,10 +838,23 @@ class Session:
                         thinking_acc.append(ev.text)
                         yield AgentThinkingDelta(text=ev.text)
                     elif ev.type == "retry":
+                        meta = ev.meta or {}
                         self._log_event(
                             "sr2.retry",
-                            {**(ev.meta or {}), "iteration": ev.iteration},
+                            {**meta, "iteration": ev.iteration},
                         )
+                        if (
+                            broken_tool_calls is not None
+                            and meta.get("reason")
+                            in {"broken_tool_call", "stray_tool_tag"}
+                        ):
+                            self._broken_call_observer.observe_retry(meta)
+                            broken_tool_calls.append(
+                                {
+                                    "group": meta.get("group"),
+                                    "tool_name": meta.get("tool_name"),
+                                }
+                            )
                     elif ev.type == "repeat_guard":
                         self._log_event("tool.repeat_guard", dict(ev.meta or {}))
                     elif ev.type == "final_answer":
