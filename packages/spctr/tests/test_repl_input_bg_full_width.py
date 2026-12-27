@@ -284,6 +284,29 @@ class _ReplPty:
         )
         return next(iter(cell_bgs))
 
+    def input_block(self, first_y: int, last_y: int):
+        """Every visible cell of the input block from *first_y* to *last_y*."""
+        return [
+            (y, self.screen.buffer[y][x].bg)
+            for y in range(first_y, last_y + 1)
+            for x in range(self.screen.columns)
+        ]
+
+    def assert_input_block_bg(self, first_y: int, last_y: int, bg: str, what: str) -> None:
+        """Every cell in the input block, including its wrapped cursor row."""
+        cells = self.input_block(first_y, last_y)
+        bad = [
+            (y, x)
+            for y in range(first_y, last_y + 1)
+            for x in range(self.screen.columns)
+            if self.screen.buffer[y][x].bg != bg
+        ]
+        assert not bad, (
+            f"{what}: every cell of input rows {first_y}..{last_y} must carry "
+            f"background {bg!r}, including the wrapped cursor row and all "
+            f"trailing cells; bad cells {bad[:10]} out of {len(cells)}\n{self.dump()}"
+        )
+
     def assert_full_width_bg(self, needle: str, bg: str, what: str) -> None:
         """Every cell of the input row carrying *needle* is *bg*, to the width.
 
@@ -521,6 +544,93 @@ def test_ac5_r1_no_color_input_area_emits_no_background() -> None:
             f"NO_COLOR must emit no background SGR at all on the input area; "
             f"found {bg_sgrs[:5]!r} in the raw byte stream"
         )
+
+
+# ---------------------------------------------------------------------------
+# G n=4 exact-fill boundary — AC1 and AC2 on a real PTY
+# ---------------------------------------------------------------------------
+
+
+def _assert_exact_fill_input_block(s: _ReplPty, n_chars: int, what: str) -> None:
+    """Paint every cell of the input block at an exact text-width multiple."""
+    row_capacity = s.screen.columns - 2  # two cells for the prompt prefix
+    assert n_chars > 0 and n_chars % row_capacity == 0
+    first_y = next(
+        y for y, text, _bgs in s.screen_rows() if text.startswith("> ")
+    )
+    # The first typed cell pins the resolved input background.  The cursor
+    # marks the end of the input block, including its wrapped cursor row.
+    bg = s.screen.buffer[first_y][2].bg
+    assert bg != "default"
+    last_y = s.screen.cursor.y
+    expected_last_y = first_y + n_chars // row_capacity
+    assert last_y == expected_last_y, (
+        f"the exact-fill text must wrap its cursor space onto visual row "
+        f"{expected_last_y}; cursor is on row {last_y}\n{s.dump()}"
+    )
+    s.assert_input_block_bg(first_y, last_y, bg, what)
+
+
+@pytest.mark.parametrize("wraps", [1, 2], ids=["one-row", "two-full-rows"])
+def test_ac1_exact_fill_every_input_row_cell_full_width_bg(wraps: int) -> None:
+    """AC1: at n = wraps * row_capacity, every input-block cell is painted.
+
+    The final, otherwise empty visual row holds only the wrapped cursor
+    space.  It and every trailing cell out to the terminal width must carry
+    the input background, not the terminal default.  ``wraps=2`` covers the
+    second full visual row and its wrapped cursor row (AC2's every-row
+    requirement for a wrapping input as well as AC1).
+    """
+    with _ReplPty(cols=_PTY_COLS, rows=_PTY_ROWS) as s:
+        s.wait_for(
+            lambda: any(t.rstrip() == ">" for _y, t, _b in s.screen_rows()),
+            what="the initial prompt",
+        )
+        row_capacity = s.screen.columns - 2
+        n_chars = wraps * row_capacity
+        s.send("a" * n_chars)
+        s.wait_for(
+            lambda: any(t.count("a") >= 10 for _y, t, _b in s.screen_rows()),
+            what=f"{n_chars} typed characters to render",
+        )
+        s.pump(1.0)
+        _assert_exact_fill_input_block(s, n_chars, "AC1/AC2: exact fill")
+
+
+# ---------------------------------------------------------------------------
+# G n=4 exact-fill boundary — AC3 on resize
+# ---------------------------------------------------------------------------
+
+
+def test_ac3_resize_onto_exact_fill_every_input_row_cell_full_width_bg() -> None:
+    """AC3: resizing onto an exact-fill width keeps the redraw fully painted.
+
+    Start below capacity so the initial rendering has ordinary padding.  A
+    resize then makes the existing text an exact multiple of the new row
+    capacity; the wrapped cursor row and all trailing cells must still carry
+    the input background after the redraw.
+    """
+    with _ReplPty(cols=_PTY_COLS, rows=_PTY_ROWS) as s:
+        s.wait_for(
+            lambda: any(t.rstrip() == ">" for _y, t, _b in s.screen_rows()),
+            what="the initial prompt",
+        )
+        old_capacity = s.screen.columns - 2
+        n_chars = old_capacity - 2
+        s.send("a" * n_chars)
+        s.wait_for(
+            lambda: any(t.count("a") >= 10 for _y, t, _b in s.screen_rows()),
+            what="the typed text before resize",
+        )
+        s.pump(0.8)
+        assert n_chars % old_capacity != 0
+
+        new_cols = n_chars + 2
+        s.resize(new_cols, _PTY_ROWS)
+        s.pump(1.5)
+        assert s.screen.columns == new_cols
+        assert n_chars % (s.screen.columns - 2) == 0
+        _assert_exact_fill_input_block(s, n_chars, "AC3: resize onto exact fill")
 
 
 # ---------------------------------------------------------------------------
