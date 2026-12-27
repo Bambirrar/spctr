@@ -84,26 +84,32 @@ class _BrokenCallObserver:
             elif event.type in {"tool_use", "tool_use_emitted"}:
                 has_tool_events = True
             yield event
-        if not has_tool_events:
-            detection = detect_tool_call_text("".join(text_parts))
-            if detection.verdict in {"broken", "stray"}:
-                group = detection.group
-                if detection.verdict == "broken" and not group:
-                    # SR2 uses tools_off when no tools were offered. The
-                    # request's tool list distinguishes that case from an
-                    # unreadable call without inspecting reply contents here.
-                    group = "tools_off" if not request.tools else "unreadable"
-                if detection.verdict == "stray":
-                    group = "stray_tag"
-                if not request.tools:
-                    group = "tools_off"
-                    tool_name = None
-                else:
-                    tool_name = detection.tool_name
-                if self._current is not None:
-                    self._current.append(
-                        {"group": group, "tool_name": tool_name}
-                    )
+        # A reply that also carries a structured call is not corrected by
+        # SR2 (FR 9): only classify text-only iterations, mirroring the
+        # orchestrator's `not iteration.had_tool_events` gate.
+        if has_tool_events:
+            return
+        detection = detect_tool_call_text("".join(text_parts))
+        if detection.verdict not in {"broken", "stray"}:
+            return
+        if detection.verdict == "stray":
+            # FR 8: SR2 strips the stray tag and yields exactly one retry
+            # event, meta reason stray_tool_tag, group stray_tag, and no
+            # new request (attempt 0). That event alone carries the signal;
+            # recording the iteration again would double-count it, and
+            # forcing tools_off here would misreport a stray tag when the
+            # request offered no tools. Trust the retry meta instead.
+            return
+        if not request.tools:
+            # SR2 uses tools_off when no tools were offered. The request's
+            # tool list distinguishes that case from an unreadable call
+            # without inspecting reply contents here.
+            group, tool_name = "tools_off", None
+        else:
+            group = detection.group or "unreadable"
+            tool_name = detection.tool_name
+        if self._current is not None:
+            self._current.append({"group": group, "tool_name": tool_name})
 
 
 @dataclass
@@ -265,7 +271,10 @@ class Session:
         )
         # sr2-216: observe the final reply too. SR2 raises on the third broken
         # call before forwarding earlier retry events; this observer retains
-        # typed classifications only, never the classified text.
+        # typed classifications only, never the classified text. A rebuild
+        # (config reload) constructs a fresh SR2, so the observer must be
+        # re-wrapped here — otherwise the rebuilt SR2 streams through the
+        # unobserved inner LLM and a mid-session rebuild loses the signal.
         self._broken_call_observer = _BrokenCallObserver(sr2._llm)
         sr2._llm = self._broken_call_observer
         return sr2
@@ -755,11 +764,21 @@ class Session:
         Other lifecycle hooks remain fire-and-forget. A timeout cancels only
         the pending signal tasks; run_hooks has already logged command
         failures and timeouts without raising them.
+
+        The drain bound is strictly larger than HOOK_TIMEOUT_S so that
+        run_hooks' own per-entry wait_for (same HOOK_TIMEOUT_S) always
+        fires first and emits its "timed out after" log line (AC5-r2)
+        before this drain cancels the task. Equal bounds race: the drain's
+        cancellation typically wins and the timeout log never appears.
         """
         tasks = list(self._broken_tool_call_tasks)
         if not tasks:
             return
-        done, pending = await asyncio.wait(tasks, timeout=HOOK_TIMEOUT_S)
+        # run_hooks runs one entry per wait_for(HOOK_TIMEOUT_S); allow one
+        # full entry plus a grace margin for process-group kill and reap.
+        done, pending = await asyncio.wait(
+            tasks, timeout=2 * HOOK_TIMEOUT_S + 1.0
+        )
         for task in pending:
             task.cancel()
         if pending:
@@ -776,9 +795,12 @@ class Session:
     ) -> AsyncIterator[AgentEvent]:
         """Stream agent events for a user message, serialized by _lock."""
         async with self._lock:
-            if broken_tool_calls is not None:
-                self._broken_call_observer.observe_turn(broken_tool_calls)
             self._refresh_sr2_if_stale()
+            if broken_tool_calls is not None:
+                # Bind AFTER any deferred rebuild: _refresh_sr2_if_stale may
+                # replace self._broken_call_observer with a fresh wrapper,
+                # and only the current wrapper receives this turn's list.
+                self._broken_call_observer.observe_turn(broken_tool_calls)
             if self._reset_pending:
                 # spctr-47: new_session() rewinds the frame's archive on the
                 # first turn — the session_rewind entry persists the reset so

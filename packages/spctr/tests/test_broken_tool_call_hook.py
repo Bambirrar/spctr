@@ -13,11 +13,12 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from sr2.config.models import BrokenToolCallError
-from sr2.models import TextBlock, TokenUsage
+from sr2.models import TextBlock, TokenUsage, ToolDefinition
 from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
 from spctr.config import AgentConfig, ModelConfig, SpctrConfig
 from spctr.core import RunContext, RunMode
 from spctr.runtime import Runtime
+from spctr.session import _BrokenCallObserver
 
 
 BROKEN = (
@@ -104,16 +105,27 @@ def _payload(path) -> dict:
 
 
 async def test_ac5_r1_two_corrections_emit_one_recovered_signal(tmp_path):
-    """AC5-r1: two corrections still produce one signal at turn end."""
-    out = tmp_path / "signal.json"
+    """AC5-r1: two corrections still produce exactly one signal at turn end.
+
+    The signal file is appended to by every emission, so a duplicate
+    emission (e.g. one per correction) is observable as two JSON documents.
+    """
+    out = tmp_path / "signals.jsonl"
+    signal_file = shlex.quote(str(out))
     runtime, session = _session(
-        BROKEN, BROKEN, "VERDICT: DONE", command=f"cat > {shlex.quote(str(out))}"
+        BROKEN, BROKEN, "VERDICT: DONE",
+        command=f"cat >> {signal_file}; echo >> {signal_file}",
     )
     try:
         result = await session.handle_user_message("go")
         assert result.text == "VERDICT: DONE"
         await runtime.aclose()
-        payload = _payload(out)
+        raw = out.read_text(encoding="utf-8")
+        # Exactly one signal for the whole two-correction turn: one JSON
+        # document, not one per broken reply.
+        lines = [line for line in raw.splitlines() if line.strip()]
+        assert len(lines) == 1, raw
+        payload = json.loads(lines[0])
         assert payload == {
             "session_id": "broken-frame",
             "hook_event_name": "BrokenToolCall",
@@ -232,3 +244,121 @@ async def test_stray_tag_emits_signal(tmp_path):
         assert payload["recovered"] is True
     finally:
         await runtime.aclose()
+
+
+async def test_stray_tag_no_tools_offers_stray_tag_group(tmp_path):
+    """A stray tag with no tools offered keeps group stray_tag (SR2 FR 8).
+
+    SR2's stray-tag path yields reason stray_tool_tag / group stray_tag
+    regardless of the offered tool list; the observer must not relabel it
+    tools_off. One signal, exactly one.
+    """
+    out = tmp_path / "signals.jsonl"
+    signal_file = shlex.quote(str(out))
+    # A config whose pipeline offers no tool providers.
+    config = _config(command=f"cat >> {signal_file}; echo >> {signal_file}")
+    config.agent.tools = []
+    config.pipeline.layers[1].tool_providers = []
+    llm = ScriptedLLM("<tool_call>plain answer")
+    with patch("spctr.live_llm.LiteLLMCallable", return_value=llm):
+        runtime = Runtime(config)
+    session = runtime.new_session("stray-no-tools-frame")
+    session.set_run_context(
+        RunContext(interface="single_shot", mode=RunMode.HEADLESS, source=None)
+    )
+    try:
+        result = await session.handle_user_message("go")
+        assert result.text == "plain answer"
+        await runtime.aclose()
+        lines = [line for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) == 1
+        payload = json.loads(lines[0])
+        assert payload["group"] == "stray_tag"
+        assert payload["tool_name"] is None
+        assert payload["recovered"] is True
+    finally:
+        await runtime.aclose()
+
+
+async def test_rebuild_mid_session_still_signals(tmp_path):
+    """A config-reload-driven deferred SR2 rebuild keeps the signal (AC5).
+
+    apply_config(rebuild_sr2=True) defers the rebuild to the next turn; the
+    rebuilt SR2 must still be wrapped in the broken-call observer, otherwise
+    a broken reply after the rebuild produces no emission.
+    """
+    out = tmp_path / "signals.jsonl"
+    signal_file = shlex.quote(str(out))
+    runtime, session = _session(
+        "first answer", BROKEN, "VERDICT: DONE",
+        command=f"cat >> {signal_file}; echo >> {signal_file}",
+    )
+    try:
+        first = await session.handle_user_message("go")
+        assert first.text == "first answer"
+        # Simulate a pipeline change on config reload: deferred rebuild.
+        session.apply_config(session.config, rebuild_sr2=True)
+        result = await session.handle_user_message("go")
+        assert result.text == "VERDICT: DONE"
+        await runtime.aclose()
+        lines = [line for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) == 1, out.read_text(encoding="utf-8")
+        payload = json.loads(lines[0])
+        assert payload["hook_event_name"] == "BrokenToolCall"
+        assert payload["group"] == "unknown_tool"
+        assert payload["tool_name"] == "write_file"
+        assert payload["recovered"] is True
+    finally:
+        await runtime.aclose()
+
+
+async def test_rebuild_then_three_broken_calls_emit_one_unrecovered(tmp_path):
+    """After a mid-session rebuild, three broken replies raise and signal once.
+
+    G's reproduction: BrokenToolCallError with zero emissions. The rebuilt
+    SR2 must still be observed so the error path records exactly one signal.
+    """
+    out = tmp_path / "signals.jsonl"
+    signal_file = shlex.quote(str(out))
+    runtime, session = _session(
+        "first answer", BROKEN, BROKEN, BROKEN,
+        command=f"cat >> {signal_file}; echo >> {signal_file}",
+    )
+    try:
+        first = await session.handle_user_message("go")
+        assert first.text == "first answer"
+        session.apply_config(session.config, rebuild_sr2=True)
+        with pytest.raises(BrokenToolCallError):
+            await session.handle_user_message("go")
+        await runtime.aclose()
+        lines = [line for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) == 1, out.read_text(encoding="utf-8")
+        payload = json.loads(lines[0])
+        assert payload["recovered"] is False
+        assert payload["group"] == "unknown_tool"
+        assert payload["tool_name"] == "write_file"
+    finally:
+        await runtime.aclose()
+
+
+async def test_observer_ignores_stray_when_inner_reports_retry_meta():
+    """The observer defers stray-tag classification to SR2's retry meta.
+
+    Direct observer unit test: a stray-tagged text-only stream must not
+    append to the turn's observation list (SR2 emits its own retry event
+    with group stray_tag); a broken call must append exactly one.
+    """
+    observations: list[dict] = []
+    observer = _BrokenCallObserver(ScriptedLLM("<tool_call>plain answer"))
+    observer.observe_turn(observations)
+    request = CompletionRequest(
+        messages=[], tools=[ToolDefinition(name="write_file", input_schema={})]
+    )
+    _ = [event async for event in observer.stream(request)]
+    assert observations == []  # stray tag: no observation, meta carries it
+
+    observations2: list[dict] = []
+    observer2 = _BrokenCallObserver(ScriptedLLM(BROKEN))
+    observer2.observe_turn(observations2)
+    _ = [event async for event in observer2.stream(request)]
+    assert observations2 == [{"group": "unknown_tool", "tool_name": "write_file"}]
