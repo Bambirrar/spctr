@@ -453,9 +453,10 @@ class _PadInputLineProcessor(Processor):
             if has_cursor_space:
                 fragments.append((self.style, " "))
             return Transformation(fragments)
+        # At an exact row fill, the last-row occupancy is zero: padding a
+        # further full row plus the cursor space paints the wrapped cursor
+        # row completely instead of leaving its trailing cells unstyled.
         last_row_used = text_width % row_capacity
-        if last_row_used == 0 and text_width > 0:
-            last_row_used = row_capacity
         # Reserve one cell for the cursor space so the line never wraps.
         pad = row_capacity - last_row_used - 1
         if pad > 0:
