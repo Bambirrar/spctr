@@ -127,6 +127,11 @@ class TestR1SiblingWins:
 
         async def fake_exec(*args, **kwargs):
             spawned.append(args)
+            out_path = Path(args[args.index("--out") + 1])
+            out_path.write_text(
+                '{"status": "done", "message": "ok", "exit_code": 0}',
+                encoding="utf-8",
+            )
             return _Proc()
 
         monkeypatch.setattr(agent_mod.asyncio, "create_subprocess_exec", fake_exec)
