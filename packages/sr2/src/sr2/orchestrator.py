@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import json
 import logging
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -318,6 +319,11 @@ class _RepeatGuard:
     JSON with sorted keys (FR 8). The same-result test is same content and
     same ``is_error`` against the previous call's *real* result, never the
     note that replaced it (FR 10, 15).
+
+    sr2-220: the guard also keeps a fingerprint history of the last
+    ``alternating_window`` executed calls. A call that is not identical to
+    the previous one but repeats a call inside that window runs the same
+    note / warning / stop ladder; 0 disables that detection.
     """
 
     def __init__(self, config: RepeatGuardConfig) -> None:
@@ -343,6 +349,24 @@ class _RepeatGuard:
         self.same_result_repeats = 0
         """Repeats within the run whose result matched the previous call's."""
 
+        # sr2-220: alternating-window detection. The consecutive comparison
+        # above only sees the previous call, so an A,B,A,B loop resets its
+        # run on every call and never fires; the window closes that hole.
+        self._window: deque[tuple[str, str]] = deque(
+            maxlen=config.alternating_window
+        )
+        """Fingerprints (FR 8 key) of the last N executed calls. ``maxlen=0``
+        (``alternating_window: 0``) disables the detection."""
+
+        self._chains: dict[tuple[str, str], tuple[int, int, tuple[Any, bool]]] = {}
+        """Per-fingerprint same-result chain: (first call number, same-result
+        repeats so far, last real result). The chain persists past the
+        window so the repeat count keeps climbing across the whole turn."""
+
+        self.stop_reason_calls: tuple[int, int] | None = None
+        """(first call, call count) of the last stop this guard emitted, set
+        by whichever ladder fired (consecutive or alternating)."""
+
     def observe(self, block: ToolUseBlock, result: ToolResultBlock) -> dict | None:
         """Number one executed call and classify it.
 
@@ -358,15 +382,31 @@ class _RepeatGuard:
         (``first_call`` / ``same_result_repeats``) breaks when a repeat's
         result differs, so a note always names the first call that returned
         that result (AC5-r1).
+
+        sr2-220: a call that is not identical to the previous one but
+        repeats a call inside the alternating window runs the same ladder
+        through :meth:`_observe_alternating`.
         """
         self.call_count += 1
         key = (block.name, json.dumps(block.input, sort_keys=True))
+        real_result = (result.content, result.is_error)
         identical = key == self._prev_key
-        same_result = identical and (result.content, result.is_error) == self._prev_result
+        same_result = identical and real_result == self._prev_result
         # FR 15: keep the REAL result for the next comparison, before the
         # content below is possibly replaced by the note.
         self._prev_key = key
-        self._prev_result = (result.content, result.is_error)
+        self._prev_result = real_result
+
+        # sr2-220: the per-fingerprint chain advances on every executed call
+        # (consecutive or not), and the window check must see only calls
+        # BEFORE this one — the current fingerprint is appended after it.
+        chain = self._chains.get(key)
+        if chain is not None and chain[2] == real_result:
+            self._chains[key] = (chain[0], chain[1] + 1, real_result)
+        else:
+            self._chains[key] = (self.call_count, 0, real_result)
+        in_window = key in self._window
+        self._window.append(key)
 
         if not identical:
             # FR 14: not identical to the previous executed call — reset both
@@ -375,7 +415,7 @@ class _RepeatGuard:
             self.identical_calls = 1
             self.first_call = self.call_count
             self.same_result_repeats = 0
-            return None
+            return self._observe_alternating(key, in_window, result)
 
         self.identical_calls += 1
         if same_result:
@@ -408,17 +448,61 @@ class _RepeatGuard:
         # except a max_identical_calls stop whose result differs from the
         # previous call's, which passes its real result (FR 13 as amended
         # 2026-10-20, sr2-123).
+        self.stop_reason_calls = (self.run_start, self.identical_calls)
         if not (stop and not same_result):
             result.content = note
         return self._meta("stop")
 
-    def _meta(self, action: str) -> dict:
-        """The repeat_guard event meta (spec spc-959 FR 17)."""
+    def _observe_alternating(
+        self,
+        key: tuple[str, str],
+        in_window: bool,
+        result: ToolResultBlock,
+    ) -> dict | None:
+        """sr2-220: the alternating-window ladder for a call that is not
+        identical to the previous executed call.
+
+        Fires when the call's fingerprint occurs inside the window and the
+        call's real result matches that fingerprint's chain (a ``repeats``
+        count of zero means the chain just restarted on this fingerprint —
+        the real result passes). The note names the chain's first call; the
+        warning is appended on repeat ``notes_before_stop`` and the next
+        repeat stops the run exactly like the consecutive ladder.
+        """
+        if not in_window:
+            return None
+        first_call, repeats, _ = self._chains[key]
+        if repeats < 1:
+            return None
+        note = self._config.note.format(first_call=first_call, repeat=repeats)
+        if repeats == self._config.notes_before_stop:
+            note += self._config.warning.format(repeat=repeats)
+        if repeats > self._config.notes_before_stop:
+            self.stop_reason_calls = (first_call, repeats + 1)
+            result.content = note
+            return self._meta("stop", first_call=first_call, repeats=repeats)
+        result.content = note
+        return self._meta("note", first_call=first_call, repeats=repeats)
+
+    def _meta(
+        self,
+        action: str,
+        first_call: int | None = None,
+        repeats: int | None = None,
+    ) -> dict:
+        """The repeat_guard event meta (spec spc-959 FR 17).
+
+        Without overrides the meta reports the consecutive run's counters;
+        the alternating ladder passes its chain's ``first_call`` and
+        ``repeats`` instead.
+        """
         return {
             "call": self.call_count,
-            "first_call": self.first_call,
+            "first_call": self.first_call if first_call is None else first_call,
             "identical_calls": self.identical_calls,
-            "same_result_repeats": self.same_result_repeats,
+            "same_result_repeats": (
+                self.same_result_repeats if repeats is None else repeats
+            ),
             "action": action,
         }
 
@@ -2276,11 +2360,17 @@ class SR2:
         repeat_guard_stop: _GuardStop | None = None
         if guard_event is not None and guard_event["action"] == "stop" and guard is not None:
             # FR 11: the guard stopped the run. turn() runs the forced final
-            # answer with reason "repeat" from this trigger.
+            # answer with reason "repeat" from this trigger. sr2-220: an
+            # alternating-window stop names its own chain, not the
+            # consecutive run's counters (the guard records whichever
+            # ladder fired last).
+            first_call, call_count = (
+                guard.stop_reason_calls
+                if guard.stop_reason_calls is not None
+                else (guard.run_start, guard.identical_calls)
+            )
             repeat_guard_stop = _GuardStop(
-                reason_text=_repeat_reason_text(
-                    guard.run_start, guard.identical_calls
-                ),
+                reason_text=_repeat_reason_text(first_call, call_count),
                 meta=guard_event,
             )
 
