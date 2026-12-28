@@ -14,7 +14,6 @@ platform-agnostic default; these cover the isolation.
 """
 from __future__ import annotations
 
-import asyncio
 import inspect
 import re
 import tempfile
@@ -24,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from reminders_loop_support import _settle
 from spctr.reminders import DeliveryLoop, Reminder
 
 # spc-1154: this file pins per-platform scoping over ONE store and seeds
@@ -120,12 +120,6 @@ def _loop(
         agent_name="miranda",
         clock=_clock_at(now),
     )
-
-
-async def _settle(loop: DeliveryLoop, polls: int = 3) -> None:
-    """Let the loop run a few polls (injected clock: no real waiting)."""
-    for _ in range(polls):
-        await asyncio.sleep(0.02)
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +249,7 @@ async def test_two_loops_one_store_deliver_their_own_rows_each(store):
     await zulip_loop.start()
     await discord_loop.start()
     await _settle(zulip_loop, polls=5)
+    await _settle(discord_loop, polls=5)
     await zulip_loop.stop()
     await discord_loop.stop()
 

@@ -14,7 +14,6 @@ the claim/mark transaction ordering (FR17) is actually exercised.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
 from datetime import datetime, timedelta
@@ -40,6 +39,7 @@ from spctr.reminders import (
 from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from reminders_loop_support import _settle  # noqa: E402
 from reminders_turn_support import _in_turn  # noqa: E402
 
 TZ = ZoneInfo("America/Phoenix")
@@ -153,12 +153,6 @@ def _loop(
         agent_name="miranda",
         clock=_clock_at(now),
     )
-
-
-async def _settle(loop: DeliveryLoop, polls: int = 3) -> None:
-    """Let the loop run a few polls (injected clock: no real waiting)."""
-    for _ in range(polls):
-        await asyncio.sleep(0.02)
 
 
 def _agent_config(reminders: dict | None) -> Any:

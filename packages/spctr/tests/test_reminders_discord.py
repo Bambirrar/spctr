@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from reminders_loop_support import _settle
 from spctr.config import AgentConfig, ModelConfig, SpctrConfig
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.interface import DiscordInterface
@@ -230,10 +231,6 @@ async def _close_agents():
   yield
   for agent in started:
     await agent.aclose()
-
-async def _settle(loop: Any, polls: int = 3) -> None:
-  for _ in range(polls):
-    await asyncio.sleep(0.02)
 
 def _row(due: datetime) -> Reminder:
   return Reminder(
@@ -499,7 +496,7 @@ class TestAC15Delivery:
     store: ReminderStore = agent.reminders.store
     store.create(_row(due=NOW - timedelta(minutes=2)))
     interface._reminders_loop._clock = lambda: NOW
-    await _settle(interface._reminders_loop)
+    await _settle(interface._reminders_loop, polls=1)  # the next is 60 s away
     row = store.get("r1")
     assert row.status == "pending"
     assert row.attempts == 1

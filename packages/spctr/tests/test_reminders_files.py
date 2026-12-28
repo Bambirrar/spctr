@@ -24,7 +24,6 @@ applies).
 """
 from __future__ import annotations
 
-import asyncio
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -35,10 +34,10 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from reminders_loop_support import _settle  # noqa: E402
 from reminders_turn_support import _in_turn  # noqa: E402
 from spctr.reminders import (  # noqa: E402
     DeliveryLoop,
-    Reminder,
     ReminderOrigin,
     ReminderStore,
     ReminderTool,
@@ -95,11 +94,6 @@ def _loop(
         agent_name="miranda",
         clock=lambda: now,
     )
-
-
-async def _settle(loop: DeliveryLoop, polls: int = 3) -> None:
-    for _ in range(polls):
-        await asyncio.sleep(0.02)
 
 
 def _store_dir(tmp_path: Path, agent: str = "miranda") -> Path:
