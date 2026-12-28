@@ -25,6 +25,7 @@ import asyncio
 import logging
 import os
 import re
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -74,6 +75,22 @@ if TYPE_CHECKING:
   from spctr.interfaces.discord.session_map import ChannelSession
 
 logger = logging.getLogger(__name__)
+
+# The run context the turn being launched must mount its channel's
+# Session under (spctr-37, the wrong-topic streaming reply). Set in the
+# LAUNCHING task's context, immediately before the turn task is created:
+# a task copies the context current where it is created (the spc-141
+# idiom the reminder turn scope uses), so the mount inside the turn task
+# reads exactly this request's context. A ContextVar rather than the
+# agent-wide slot because the slot is stamped outside the turn lock: a
+# concurrent channel's message re-stamps it between this turn's launch
+# and its mount, and an entry that cannot derive a channel (the
+# interactions gateway) never stamps it at all — both leaked another
+# conversation's topic into the reply. Unset means "no context carried":
+# the mount falls back to the agent-wide slot, as before.
+_turn_run_context: ContextVar[RunContext | None] = ContextVar(
+  "spctr_discord_turn_run_context", default=None
+)
 
 
 class DiscordInterface:
@@ -619,6 +636,12 @@ class DiscordInterface:
     the ``channel_areas`` map in force is the one this message loaded.
     Uses the message's own channel — not any thread later created for the
     reply — so a fresh auto-created thread never shifts the area.
+
+    Discord always resolves an area: "no area" reaches ``RunContext`` as
+    ``""``, never ``None`` — ``None`` means "this interface does not do
+    areas" and would let ``PlanResolver`` fall through to
+    ``SR2_PROJECT``/cwd, the silent-substitution bug this feature exists
+    to remove.
     """
     ctx = self._run_context_for_channel(channel_obj)
     if ctx is not None:
@@ -634,7 +657,7 @@ class DiscordInterface:
 
     The derivation ``_stamp_area`` has always done — from the channel the
     request arrived in (its parent's, for a thread) — but pure: it reads
-    no shared state, so a turn can carry and re-seat its own context even
+    no shared state, so a turn can carry and mount its own context even
     after another channel's message stamped the agent-wide slot
     (spctr-37: the wrong-topic streaming reply). ``channel_obj`` may be
     None when the platform delivered only a channel id (the interactions
@@ -658,7 +681,9 @@ class DiscordInterface:
       resolved, _provenance = resolve_area(
         channel_id, None, self.config.channel_areas
       )
-      logger.info("area=%s (channel id only, channel=%s)", resolved or "", channel_id)
+      logger.info(
+        "area=%s (channel id only, channel=%s)", resolved or "", channel_id
+      )
       return RunContext(
         interface="discord",
         mode=RunMode.INTERACTIVE,
@@ -756,11 +781,13 @@ class DiscordInterface:
     ):
       return
 
-    # The context THIS request derived from its own channel, carried with
-    # the turn so its Session mounts under its own topic no matter what
-    # other channels stamp meanwhile (spctr-37). The agent-wide slot is
-    # also stamped, as before, for readers outside the turn.
-    run_context = self._stamp_area(channel_obj)
+    # The context THIS request derived from its own channel, carried to
+    # its turn through the launching task's context (spctr-37). The
+    # agent-wide slot is also stamped, as before, for readers outside the
+    # turn; the turn task copies this task's context at creation and
+    # mounts its Session from the carried context, so a stamp landing
+    # meanwhile cannot leak another channel's topic into the reply.
+    _turn_run_context.set(self._stamp_area(channel_obj))
 
     # Reminders (spc-141): carry this turn's origin and guild, and follow a
     # live-reload re-seat (spc-143) before this turn's tool can create a row.
@@ -780,7 +807,7 @@ class DiscordInterface:
         target = await self._resolve_target_channel(
           message, channel_id, channel_obj
         )
-        await self._handle_command(command, rest, target, run_context=run_context)
+        await self._handle_command(command, rest, target)
         return
 
       # Determine effective channel for threading
@@ -822,8 +849,9 @@ class DiscordInterface:
         content = f"{content}\n\n{block}" if content else block
 
       # Regular message — process through the agent (cancellable via /stop)
-      await self._run_agent(content, target_channel_id, images, run_context=run_context)
+      await self._run_agent(content, target_channel_id, images)
     finally:
+      _turn_run_context.set(None)
       self._schedules_turn_close(schedules_token)
       self._reminders_turn_close(reminders_token)
 
@@ -1014,8 +1042,6 @@ class DiscordInterface:
     content: str,
     channel_id: int,
     images: list[Any] | None = None,
-    *,
-    run_context: RunContext | None = None,
   ) -> None:
     """Run one agent turn as a cancellable task so /stop can abort it.
 
@@ -1024,20 +1050,13 @@ class DiscordInterface:
     ``except Exception`` never swallows it) unwinds ``_process_through_agent``
     without finalizing; we then render the partial output plus a stop note.
 
-    ``run_context`` is the context THIS request's channel derived, carried
-    with the turn instead of re-read from the agent-wide slot: it is what
-    the channel's Session mounts under, so a stamp that lands between this
-    request's entry and its mount cannot leak another channel's topic into
-    the reply (spctr-37, the wrong-topic streaming reply). With none
-    carried, the slot some other path stamped applies, as before.
-
     The task is born from the CALLER'S context (spc-141): a task copies
     the context current where it is created, so the reminder turn scope
     set around ``_process_message`` reaches the tool the model calls
     over here.
     """
     task = asyncio.ensure_future(
-      self._process_through_agent(content, channel_id, images, run_context=run_context)
+      self._process_through_agent(content, channel_id, images)
     )
     self._active_runs[channel_id] = task
     try:
@@ -1104,8 +1123,6 @@ class DiscordInterface:
     command: str,
     rest: str,
     channel_id: int,
-    *,
-    run_context: RunContext | None = None,
   ) -> None:
     """Process a slash command.
 
@@ -1113,8 +1130,6 @@ class DiscordInterface:
         command: Command name (already lowercase).
         rest: Remainder of message content.
         channel_id: Discord channel ID.
-        run_context: The request's own derived context, carried into any
-            turn this command launches (spctr-37).
     """
     # /hb — probe Harbinger via the CLI, bypassing the LLM entirely.
     if command == "hb":
@@ -1143,9 +1158,7 @@ class DiscordInterface:
     # /retry — re-run the last user message, dropping the turn it replaces.
     if command == "retry":
       if self._adapter is not None:
-        recalled = await self._rewind_channel(
-          channel_id, retry=True, run_context=run_context
-        )
+        recalled = await self._rewind_channel(channel_id, retry=True)
         if recalled is None:
           await self._adapter.send_message(
             channel_id,
@@ -1153,14 +1166,14 @@ class DiscordInterface:
           )
         else:
           text, images = recalled
-          await self._run_agent(text, channel_id, images, run_context=run_context)
+          await self._run_agent(text, channel_id, images)
       return
 
     ctx = self._command_context(channel_id)
     response = handle_command(command, rest, ctx)
 
     if command == "reset":
-      await self._rewind_channel(channel_id, run_context=run_context)
+      await self._rewind_channel(channel_id)
 
     if response is not None:
       if self._adapter is not None:
@@ -1170,7 +1183,7 @@ class DiscordInterface:
 
     # /ask with content — process through agent
     if command == "ask" and rest.strip():
-      await self._run_agent(rest, channel_id, None, run_context=run_context)
+      await self._run_agent(rest, channel_id)
 
   async def _handle_slash(
     self,
@@ -1217,14 +1230,15 @@ class DiscordInterface:
       return
 
     # This interaction's own run context, derived before any await so no
-    # other channel's stamp can slip in first (spctr-37). With a
-    # resolvable channel object the agent-wide slot is also stamped,
-    # exactly as before; with only an id the turn still carries its own
-    # context instead of reading a slot some other channel stamped last.
+    # other channel's stamp can slip in first (spctr-37), and carried to
+    # its turn through this task's context. With a resolvable channel
+    # object the agent-wide slot is also stamped, exactly as before; with
+    # only an id the turn still carries its own context instead of
+    # reading a slot some other channel stamped last.
     if channel_obj is not None:
-      run_context = self._stamp_area(channel_obj)
+      _turn_run_context.set(self._stamp_area(channel_obj))
     else:
-      run_context = self._run_context_for_channel(channel_obj, channel_id)
+      _turn_run_context.set(self._run_context_for_channel(channel_obj, channel_id))
 
     # Reminders (spc-141): this interaction's turn carries its own origin
     # and guild, and follows a live-reload re-seat, exactly like the
@@ -1242,10 +1256,9 @@ class DiscordInterface:
     try:
       await self._sync_reminders()
       await self._sync_schedules()
-      await self._dispatch_slash(
-        name, text, interaction, channel_id, channel_obj, run_context=run_context
-      )
+      await self._dispatch_slash(name, text, interaction, channel_id, channel_obj)
     finally:
+      _turn_run_context.set(None)
       self._schedules_turn_close(schedules_token)
       self._reminders_turn_close(reminders_token)
 
@@ -1256,15 +1269,8 @@ class DiscordInterface:
     interaction: Any,
     channel_id: int,
     channel_obj: Any,
-    *,
-    run_context: RunContext | None = None,
   ) -> None:
-    """The slash command bodies, running inside the turn's reminder scope.
-
-    ``run_context`` is the interaction's own derived context (spctr-37),
-    carried into any turn launched here so its Session mounts under its
-    own topic.
-    """
+    """The slash command bodies, running inside the turn's reminder scope."""
     # /hb — probe Harbinger via the CLI, bypassing the LLM. Can take a few
     # seconds, so defer first to keep the interaction alive.
     if name == "hb":
@@ -1290,9 +1296,7 @@ class DiscordInterface:
     # /retry — re-run the last user message. Ack with the recalled prompt as
     # a visible anchor, then stream into the channel like a normal message.
     if name == "retry":
-      recalled = await self._rewind_channel(
-        channel_id, retry=True, run_context=run_context
-      )
+      recalled = await self._rewind_channel(channel_id, retry=True)
       if recalled is None:
         await self._adapter.interaction_send(
           interaction,
@@ -1301,7 +1305,7 @@ class DiscordInterface:
         return
       text, images = recalled
       await self._adapter.interaction_send(interaction, f"🔁 {text}")
-      await self._run_agent(text, channel_id, images, run_context=run_context)
+      await self._run_agent(text, channel_id, images)
       return
 
     # /ask — run the agent loop. Acknowledge with the prompt as a visible
@@ -1315,7 +1319,7 @@ class DiscordInterface:
         )
         return
       await self._adapter.interaction_send(interaction, f"💭 {prompt}")
-      await self._run_agent(prompt, channel_id, None, run_context=run_context)
+      await self._run_agent(prompt, channel_id)
       return
 
     # Text-producing commands: /new, /status, /help.
@@ -1323,7 +1327,7 @@ class DiscordInterface:
     response = handle_command(name, text, ctx)
 
     if name == "reset":
-      await self._rewind_channel(channel_id, run_context=run_context)
+      await self._rewind_channel(channel_id)
 
     if response is not None:
       for chunk in chunk_message(response, self.config.max_message_length):
@@ -1336,8 +1340,6 @@ class DiscordInterface:
     content: str,
     channel_id: int,
     images: list[Any] | None = None,
-    *,
-    run_context: RunContext | None = None,
   ) -> None:
     """Route a message through the Agent and stream the response.
 
@@ -1349,14 +1351,11 @@ class DiscordInterface:
         channel_id: Discord channel ID.
         images: Base64 image blocks riding this turn as vision content
             (spc-1149); None or empty for text-only turns.
-        run_context: This request's own derived context, mounted onto the
-            channel's Session (spctr-37); None falls back to the
-            agent-wide slot, as before.
     """
     if self._adapter is None or self._agent is None:
       return
 
-    session = self._channel_session(channel_id, run_context)
+    session = self._channel_session(channel_id)
 
     # Send initial placeholder message for streaming
     thinking_msg = await self._adapter.send_message(
@@ -1698,24 +1697,27 @@ class DiscordInterface:
       # single tracked future.
       self._render_progress(channel_id, message_id)
 
-  def _channel_session(
-    self, channel_id: int, run_context: RunContext | None = None
-  ) -> ChannelSession:
+  def _channel_session(self, channel_id: int) -> ChannelSession:
     """The channel's ChannelSession, its spctr Session created lazily.
 
     spctr-47 (AC 19): every channel holds its own Session on the shared
     Runtime — SR2 loads that channel's history from the shared store.
     The new Session gets this interface's run context with the channel
-    as its source. ``run_context`` is the request's own derived context
-    (spctr-37): the mount must use it rather than the agent-wide slot,
-    which a concurrent channel's message may have stamped in between.
+    as its source. The context mounted is the one the LAUNCHING task
+    carried for this turn (``_turn_run_context``, spctr-37) — the
+    request's own derivation, immune to a concurrent channel's stamp —
+    falling back to the agent-wide slot only when nothing was carried
+    (direct callers of ``_rewind_channel``/``_run_agent`` in tests and
+    embedders).
     """
     session = self._session_map.get_or_create(channel_id)
     if session.session is None and self._agent is not None:
       from spctr.core import RunContext, RunMode
 
       session.session = self._agent.create_session(session.session_id)
-      rc = run_context if run_context is not None else self._agent.run_context
+      rc = _turn_run_context.get()
+      if rc is None:
+        rc = self._agent.run_context
       if rc is not None:
         session.session.set_run_context(
           RunContext(
@@ -1728,11 +1730,7 @@ class DiscordInterface:
     return session
 
   async def _rewind_channel(
-    self,
-    channel_id: int,
-    *,
-    retry: bool = False,
-    run_context: RunContext | None = None,
+    self, channel_id: int, *, retry: bool = False
   ) -> tuple[str, list[Any]] | None:
     """Persist a reset/retry through SR2's rewind API (spctr-47, FR 8).
 
@@ -1741,8 +1739,6 @@ class DiscordInterface:
     empty (reset) or replays the recalled user input (retry). A retry
     returns ``(text, images)`` — the recalled turn's user blocks — or
     None when there is no turn to retry (nothing is written).
-    ``run_context`` is the request's own derived context for the Session
-    mount (spctr-37).
     """
     from sr2.models import ImageBlock, TextBlock
 
@@ -1750,7 +1746,7 @@ class DiscordInterface:
     if agent is None:
       return None
     async with self._agent_turn_lock:
-      session = self._channel_session(channel_id, run_context)
+      session = self._channel_session(channel_id)
       if session.session is None:
         return None
       if retry:
