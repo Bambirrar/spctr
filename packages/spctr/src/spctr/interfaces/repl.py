@@ -906,7 +906,11 @@ class REPLInterface:
         # spctr-112 AC3: route stdout/stderr through prompt_toolkit's
         # patch_stdout so async output printed while the prompt is active
         # is rendered above the prompt instead of corrupting the input row.
-        with patch_stdout():
+        # raw=True (spctr-120): a non-raw proxy funnels every write through
+        # Vt100_Output.write(), which replaces each ESC byte with '?' —
+        # Rich's styled turn output would render as literal '?[2K' garbage.
+        # raw makes the proxy use write_raw, preserving the escape sequences.
+        with patch_stdout(raw=True):
             while self._running:
                 # prompt_async is a real coroutine — await it directly so the event
                 # loop stays free and stop() can interrupt between turns.  (Do NOT

@@ -369,6 +369,48 @@ async def test_stream_turn_dispatches_text(make_mock_agent) -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_loop_wraps_prompt_in_raw_patch_stdout(make_mock_agent, monkeypatch) -> None:
+    """spctr-120: the loop's patch_stdout must be raw.
+
+    A non-raw StdoutProxy routes Rich's styled output through prompt_toolkit's
+    renderer, which replaces every ESC byte with '?' (Vt100_Output.write) —
+    the whole turn renders as literal ``?[2K`` garbage. ``raw=True`` makes the
+    proxy use write_raw, which preserves the escape sequences.
+    """
+    captured: list[dict] = []
+
+    import contextlib
+
+    import prompt_toolkit.patch_stdout as pt_ps
+
+    @contextlib.contextmanager
+    def _spy_patch_stdout(**kwargs):
+        captured.append(kwargs)
+        yield
+
+    # run() imports patch_stdout locally at call time, so patch the source
+    # module the import resolves against.
+    monkeypatch.setattr(pt_ps, "patch_stdout", _spy_patch_stdout)
+
+    agent = make_mock_agent(stream_events=[])
+    iface, _sink = _make_repl_with_sink()
+    await iface.start(agent)
+
+    class FakeSession:
+        async def prompt_async(self):
+            raise EOFError
+
+    monkeypatch.setattr(
+        "spctr.interfaces.repl._make_prompt_session",
+        lambda completer: FakeSession(),
+    )
+
+    await iface.run(agent)
+
+    assert captured == [{"raw": True}]
+
+
+@pytest.mark.asyncio
 async def test_run_loop_processes_commands_and_text(make_mock_agent, monkeypatch) -> None:
     """run() loops: dispatches a slash command, then a text turn, then /quit."""
     from spctr.events import AgentDone
