@@ -154,6 +154,34 @@ def test_tripwire_defaults():
     assert tripwire.enabled is False
     assert tripwire.min_span_calls == 30
     assert tripwire.notes_before_stop == 1
-    assert tripwire.tools == ["terminal"]
+    assert tripwire.tools == ["terminal", "bash"]
     assert tripwire.command_argument == "command"
     assert tripwire.command_pattern == r"pytest|run_tests"
+
+
+async def test_tripwire_counts_failing_test_run_through_bash():
+    """AC4-r4: the tripwire counts a failing test run under either name —
+    a run through the ``bash`` alias is observed exactly like ``terminal``.
+    """
+    from sr2.config.models import TripwireConfig
+    from sr2.tripwire import Tripwire
+
+    config = TripwireConfig(enabled=True, min_span_calls=2, notes_before_stop=1)
+    assert config.tools == ["terminal", "bash"]
+    tripwire = Tripwire(config)
+
+    command = {"command": "cd /w && pytest tests/test_x.py -q 2>&1 | tail -5"}
+    # min_span_calls=2: the detection needs a run at least 2 calls after the
+    # first, so three identical failing runs through bash are needed.
+    assert tripwire.observe("bash", command, FAILING_OUTPUT) is None
+    assert tripwire.observe("bash", command, FAILING_OUTPUT) is None
+    action = tripwire.observe("bash", command, FAILING_OUTPUT)
+    assert action == "note", "the same failing run through bash is counted"
+    assert tripwire.detections == 1
+
+    # A run through terminal is counted too, and mixed names share the span.
+    tripwire2 = Tripwire(config)
+    assert tripwire2.observe("terminal", command, FAILING_OUTPUT) is None
+    assert tripwire2.observe("bash", command, FAILING_OUTPUT) is None
+    assert tripwire2.observe("bash", command, FAILING_OUTPUT) == "note"
+    assert tripwire2.detections == 1

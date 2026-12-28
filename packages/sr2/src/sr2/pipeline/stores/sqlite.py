@@ -29,6 +29,7 @@ from sr2.pipeline.provenance import (
     Entry,
     EntryOrigin,
     SessionSummary,
+    _remapped_copies,
 )
 
 # ---------------------------------------------------------------------------
@@ -261,11 +262,20 @@ class SQLiteProvenanceStore:
         await store.close()
     """
 
-    def __init__(self, path: str | Path | None = None, *, db_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        db_path: str | Path | None = None,
+        busy_timeout_ms: int = 5000,
+    ) -> None:
         resolved = db_path if path is None else path
         if resolved is None:
             raise ValueError("Either 'path' or 'db_path' must be provided")
+        if busy_timeout_ms < 0:
+            raise ValueError("busy_timeout_ms must be nonnegative")
         self._path = Path(resolved)
+        self._busy_timeout_ms = busy_timeout_ms
         self._db: aiosqlite.Connection | None = None
 
     async def connect(self) -> None:
@@ -280,7 +290,11 @@ class SQLiteProvenanceStore:
         # FR 12 (spctr-47): WAL + busy timeout so several processes can append
         # to one shared conversation DB without serializing errors.
         await self._db.execute("PRAGMA journal_mode = WAL")
-        await self._db.execute("PRAGMA busy_timeout = 5000")
+        # sr2-198: the timeout is configurable (PipelineConfig
+        # provenance_busy_timeout_ms); only a validated nonnegative integer
+        # is ever interpolated here. Changing it for a connected store
+        # requires a reconnect/restart.
+        await self._db.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         await self._db.execute("PRAGMA foreign_keys = ON")
         for statement in _DDL.strip().split(";\n"):
             stmt = statement.strip()
@@ -534,6 +548,21 @@ class SQLiteProvenanceStore:
         )
         row = await cursor.fetchone()
         return row[0] if row is not None else None
+
+    async def copy_session(self, from_id: str, to_id: str) -> int:
+        """Copy every entry of ``from_id`` under ``to_id`` (FR 19).
+
+        Idempotent: a destination session that already holds entries
+        receives nothing. Fresh ids are minted for the copies and
+        sources are remapped onto them; references outside the copied
+        set keep their original ids.
+        """
+        entries = await self.get_session(from_id)
+        if not entries or await self.get_session(to_id):
+            return 0
+        copies = _remapped_copies(entries, to_id)
+        await self.write_batch(copies)
+        return len(copies)
 
     async def conversation_index(self, session_id: str) -> list[ConversationIndexEntry]:
         """Recover ordering without decoding payloads or following source links."""

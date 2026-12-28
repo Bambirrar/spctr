@@ -108,12 +108,16 @@ class Runtime:
         self.config = config
         self.registry = ToolRegistry()
 
-        # Resolve workspace root for confinement (FR1)
+        # Resolve workspace root for confinement (FR1). Multi-root (spc-1200):
+        # a colon-separated SR2_WORKSPACE is passed through verbatim — the
+        # tools' WorkspaceFloor parses it; a single root stays canonicalized.
         self.workspace_root: str | None = None
         workspace_raw = os.environ.get("SR2_WORKSPACE")
         if workspace_raw:
-            from pathlib import Path
-            self.workspace_root = str(Path(workspace_raw).resolve())
+            if ":" in workspace_raw:
+                self.workspace_root = workspace_raw
+            else:
+                self.workspace_root = str(Path(workspace_raw).resolve())
 
         # Names registered from agent.tools, tracked so a later config reload
         # can tell a tool this config dropped from one an MCP server supplied.
@@ -652,6 +656,14 @@ class Runtime:
                 )
                 continue
             registered.add(name)
+            # Aliases the tool class declared (e.g. ``bash`` for
+            # ``terminal``) are retired together with the primary name on a
+            # later reload that drops this tool (FR 10 / sr2-215).
+            registered.update(
+                alias
+                for alias, primary in self.registry._aliases.items()
+                if primary == name
+            )
 
         # Retire tools an earlier config declared and this one does not. MCP
         # bridges and auto-injected tools are absent from _config_tool_names,
@@ -955,7 +967,10 @@ class Runtime:
             from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
 
             self._provenance_store = SQLiteProvenanceStore(
-                db_path=self._provenance_store_path
+                db_path=self._provenance_store_path,
+                # sr2-198: configurable busy timeout; requires a restart for
+                # an already-connected store (no reconnect API).
+                busy_timeout_ms=self.config.pipeline.provenance_busy_timeout_ms,
             )
             await self._provenance_store.connect()
             for session in list(self._sessions):
@@ -1048,6 +1063,11 @@ class Runtime:
 
         Safe to call even if initialize() was never called.
         """
+        # sr2-216, FR 11: a dispatch closes its loop immediately after the
+        # turn. Drain only BrokenToolCall chains first, bounded per session by
+        # HOOK_TIMEOUT_S; all other lifecycle hooks remain fire-and-forget.
+        for session in list(self._sessions):
+            await session.drain_broken_tool_call_hooks()
         await self._session_logs.aclose()
         if self._provenance_store is not None:
             close = getattr(self._provenance_store, "close", None)

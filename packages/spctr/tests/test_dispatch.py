@@ -581,3 +581,128 @@ def test_dispatch_log_file_read_only_home_falls_back_to_temp(
 
     log = _dispatch_log_file()
     assert log.parent.exists()
+
+
+# ---------------------------------------------------------------------------
+# AC2-r2 (sr2-213): three broken tool calls in a row through spctr dispatch
+# ---------------------------------------------------------------------------
+
+_BROKEN_MARKUP = (
+    "<tool_call>write_file<arg_key>path</arg_key>"
+    "<arg_value>/tmp/x</arg_value></tool_call>"
+)
+
+
+def _start_broken_call_fake_llm():
+    """Scripted endpoint that returns broken tool-call markup as text on
+    every completion — the server-returned-as-text failure mode (FR 1)."""
+    state = {"calls": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if not self.path.rstrip("/").endswith("/chat/completions"):
+                self.send_error(404)
+                return
+            state["calls"] += 1
+            body = _sse(
+                _chunk({"role": "assistant", "content": _BROKEN_MARKUP}),
+                _chunk({}, finish="stop"),
+                _usage_chunk(),
+            )
+            payload = body
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    return server, base_url, state
+
+
+def test_dispatch_e2e_broken_tool_call_exits_error(tmp_path):
+    """AC2-r2: three broken tool calls in a row through `spctr dispatch` —
+    status `error`, exit code 5, empty message."""
+    server, base_url, llm_state = _start_broken_call_fake_llm()
+    try:
+        home, agents = _write_isolated_home(tmp_path, base_url=base_url)
+        env = _child_env(home)
+
+        proc = _run_dispatch_cli(
+            [
+                "--agent", "e2e-dispatch",
+                "--agents-dir", str(agents),
+                "--prompt", "Write a file.",
+                "--timeout", "90",
+            ],
+            env=env,
+            cwd=tmp_path,
+        )
+
+        assert proc.returncode == STATUS_EXIT_CODES["error"], proc.stderr[-2000:]
+        envelope = json.loads(proc.stdout)
+        assert envelope["status"] == "error"
+        assert envelope["exit_code"] == 5
+        assert envelope["message"] == ""
+        # The fake really served the broken markup three times.
+        assert llm_state["calls"] >= 3
+    finally:
+        server.shutdown()
+
+
+def test_dispatch_e2e_broken_call_signal_survives_exit(tmp_path):
+    """AC5-r5: the signal file exists after dispatch's event loop exits."""
+    signal = tmp_path / "broken-call-signal.json"
+    server, base_url, llm_state = _start_broken_call_fake_llm()
+    try:
+        config = _CONFIG_TEMPLATE + f"""
+hooks:
+  BrokenToolCall:
+    - command: cat > {signal}
+"""
+        home, agents = _write_isolated_home(
+            tmp_path, template=config, base_url=base_url
+        )
+        env = _child_env(home)
+        proc = _run_dispatch_cli(
+            [
+                "--agent", "e2e-dispatch",
+                "--agents-dir", str(agents),
+                "--prompt", "Write a file.",
+                "--timeout", "90",
+            ],
+            env=env,
+            cwd=tmp_path,
+        )
+
+        assert proc.returncode == STATUS_EXIT_CODES["error"], proc.stderr[-2000:]
+        # This assertion is specifically about process exit, not a later flush.
+        assert signal.is_file(), proc.stderr[-2000:]
+        payload = json.loads(signal.read_text(encoding="utf-8"))
+        assert payload["hook_event_name"] == "BrokenToolCall"
+        assert payload["session_id"].startswith("dispatch-e2e-dispatch-")
+        assert payload["agent"] == "e2e-dispatch"
+        assert payload["model"] == LLM_MODEL
+        # The e2e agent config offers no tools (tools: []), so the spec
+        # Interfaces classify the group as tools_off with no tool name.
+        assert payload["group"] == "tools_off"
+        assert payload["tool_name"] is None
+        assert payload["recovered"] is False
+        assert _BROKEN_MARKUP not in signal.read_text(encoding="utf-8")
+        assert llm_state["calls"] >= 3
+    finally:
+        server.shutdown()

@@ -1063,3 +1063,220 @@ class TestRepeatGuardConfigDefaults:
 
         assert _repeat_reason_text(1, 4) == REASON_1_4
         assert _repeat_reason_text(2, 10) == "you repeated call 2 10 times"
+
+
+# ---------------------------------------------------------------------------
+# sr2-220 — alternating-window repeat detection (vault-611)
+#
+# The vault-295 shape: two near-identical commands interleaved A,B,A,B,…
+# No two consecutive calls share a fingerprint, so the consecutive guard
+# never fires; the alternating window must.
+# ---------------------------------------------------------------------------
+
+GIT_SHOW_INPUT = {"command": "git show HEAD"}
+GIT_STATUS_INPUT = {"command": "git status --short"}
+
+#: A note carrying ``{first_call}`` and ``{repeat}`` so the two are
+#: distinguishable in the asserted result text.
+ALT_NOTE = "DUP {first_call} r{repeat} END"
+
+
+def _git_show(call_id: str) -> StreamEvent:
+    return tool_use_event(
+        tool_use_id=call_id, tool_name="shell", tool_input=dict(GIT_SHOW_INPUT)
+    )
+
+
+def _git_status(call_id: str) -> StreamEvent:
+    return tool_use_event(
+        tool_use_id=call_id, tool_name="shell", tool_input=dict(GIT_STATUS_INPUT)
+    )
+
+
+def _alternating_sequences() -> list[list[StreamEvent]]:
+    """A,B,A,B,A,B,A — seven executed calls, no two consecutive identical."""
+    return [
+        _iter_events(_git_show("a1")),
+        _iter_events(_git_status("b2")),
+        _iter_events(_git_show("a3")),
+        _iter_events(_git_status("b4")),
+        _iter_events(_git_show("a5")),
+        _iter_events(_git_status("b6")),
+        _iter_events(_git_show("a7")),
+    ]
+
+
+def _alt_script() -> dict[str, str]:
+    return {cid: "ok" for cid in ("a1", "b2", "a3", "b4", "a5", "b6", "a7")}
+
+
+def _alt_notes(first_calls: tuple[int, ...], repeat: int) -> set[str]:
+    """The note texts for ``repeat`` naming any of ``first_calls``."""
+    return {ALT_NOTE.format(first_call=f, repeat=repeat) for f in first_calls}
+
+
+def _with_warning(notes: set[str], repeat: int) -> set[str]:
+    warning = DEFAULT_REPEAT_WARNING.format(repeat=repeat)
+    return {n + warning for n in notes}
+
+
+def _results_for(llm, call_id: str) -> list[str]:
+    """Every result content shown to the model for call ``call_id``, in
+    request order. The forced final-answer request re-sends the stop
+    iteration's result, so entries may repeat; all must agree."""
+    return [
+        block.content
+        for request in llm.stream_calls
+        for message in request.messages
+        for block in message.content
+        if isinstance(block, ToolResultBlock) and block.tool_use_id == call_id
+    ]
+
+
+def _assert_seen(llm, call_id: str, allowed: set[str]) -> None:
+    seen = _results_for(llm, call_id)
+    assert seen, f"call {call_id}'s result never reached the model"
+    assert set(seen) == {seen[0]}, f"call {call_id} shown inconsistent results: {seen}"
+    assert seen[0] in allowed, (
+        f"call {call_id} shown {seen[0]!r}; expected one of {sorted(allowed)}"
+    )
+
+
+class TestAC1AlternatingLoop:
+    @pytest.mark.asyncio
+    async def test_ac1_alternating_loop_notes_on_repeats(self):
+        """AC1: in an A,B,A,B loop of identical-result calls, every call that
+        repeats a call inside the window gets the note instead of its real
+        result; repeat ``notes_before_stop`` also carries the warning. All
+        calls still execute."""
+        config = _config(repeat_guard=_guard(note=ALT_NOTE))
+        script = _alt_script()
+        events, llm, executor = await _run_turn(config, _alternating_sequences(), script)
+
+        assert executor.order == ["a1", "b2", "a3", "b4", "a5", "b6", "a7"]
+
+        # a3 repeats a1, b4 repeats b2 — the only matching earlier calls, so
+        # the notes name them exactly. a5 and b6 are repeat 2 and carry the
+        # warning; the earlier call they name is a window match (any earlier
+        # call with the same fingerprint qualifies).
+        _assert_seen(llm, "a3", _alt_notes((1,), 1))
+        _assert_seen(llm, "b4", _alt_notes((2,), 1))
+        _assert_seen(llm, "a5", _with_warning(_alt_notes((1, 3), 2), 2))
+        _assert_seen(llm, "b6", _with_warning(_alt_notes((2, 4), 2), 2))
+        _assert_seen(llm, "a1", {"ok"})
+        _assert_seen(llm, "b2", {"ok"})
+
+        note_events = [e.meta for e in _rg_events(events) if e.meta["action"] == "note"]
+        assert [m["call"] for m in note_events] == [3, 4, 5, 6]
+        assert note_events[0]["first_call"] == 1
+        assert note_events[1]["first_call"] == 2
+        assert note_events[2]["first_call"] in (1, 3)
+        assert note_events[3]["first_call"] in (2, 4)
+
+    @pytest.mark.asyncio
+    async def test_ac1_alternating_loop_stops_through_forced_final_answer(self):
+        """AC1: once the ladder is exhausted the run stops through the forced
+        final answer with reason ``repeat``, and the stop meta names the
+        matched earlier call as ``first_call``."""
+        config = _config(repeat_guard=_guard(note=ALT_NOTE))
+        events, llm, executor = await _run_turn(
+            config, _alternating_sequences(), _alt_script()
+        )
+
+        assert executor.order == ["a1", "b2", "a3", "b4", "a5", "b6", "a7"]
+        assert len(llm.stream_calls) == 8, "7 iterations plus exactly one forced call"
+        forced_request = llm.stream_calls[7]
+        assert forced_request.tools is None
+        fa = _fa_events(events)
+        assert len(fa) == 1 and fa[0].meta == {"reason": "repeat", "fallback_used": False}
+        assert _final_text(events) == "FINAL"
+        assert events[-1].type == "end"
+
+        stops = [e.meta for e in _rg_events(events) if e.meta["action"] == "stop"]
+        assert len(stops) == 1
+        stop = stops[0]
+        assert stop["call"] == 7
+        # The stop is the third same-result repeat of the git-show chain; the
+        # meta names an earlier executed call with the same fingerprint.
+        assert stop["same_result_repeats"] == 3
+        assert stop["first_call"] in (1, 3, 5)
+        _assert_seen(llm, "a7", _alt_notes((1, 3, 5), 3))
+
+
+class TestAC2AlternatingWindowConfig:
+    @pytest.mark.asyncio
+    async def test_ac2_window_zero_disables_alternating_detection(self):
+        """AC2: with ``alternating_window: 0`` the A,B,A,B loop runs to its
+        natural end — no repeat_guard or final_answer events, every result
+        real, no forced call."""
+        config = _config(repeat_guard=_guard(alternating_window=0))
+        assert config.repeat_guard.alternating_window == 0
+        script = _alt_script()
+        events, llm, executor = await _run_turn(config, _alternating_sequences(), script)
+
+        assert executor.order == ["a1", "b2", "a3", "b4", "a5", "b6", "a7"]
+        assert _rg_events(events) == []
+        assert _fa_events(events) == []
+        _assert_results(llm, script, {})
+        assert len(llm.stream_calls) == 8, "7 tool iterations plus the closing text reply"
+        assert events[-1].type == "end"
+
+    @pytest.mark.asyncio
+    async def test_ac2_window_zero_keeps_consecutive_detection(self):
+        """AC2: window 0 disables only the new detection — consecutive
+        identical calls still get the note and the warning, unchanged."""
+        config = _config(repeat_guard=_guard(alternating_window=0))
+        assert config.repeat_guard.alternating_window == 0
+        script = {"c1": "1 failed", "c2": "1 failed", "c3": "1 failed"}
+        events, llm, executor = await _run_turn(
+            config,
+            [_iter_events(_x("c1")), _iter_events(_x("c2")), _iter_events(_x("c3"))],
+            script,
+        )
+
+        assert executor.order == ["c1", "c2", "c3"]
+        _assert_results(
+            llm,
+            script,
+            {
+                "c2": _note(1, 1),
+                "c3": _note(1, 2) + DEFAULT_REPEAT_WARNING.format(repeat=2),
+            },
+        )
+        assert len(llm.stream_calls) == 4, "3 tool iterations plus the closing text reply"
+        assert events[-1].type == "end"
+
+    @pytest.mark.asyncio
+    async def test_ac2_default_window_distant_revisit_does_not_fire(self):
+        """AC2: at the default window, a call that revisits an earlier call
+        only after more than N distinct intervening calls does not fire —
+        no false positive."""
+        config = _config(repeat_guard=_guard())
+        assert config.repeat_guard.alternating_window == 4
+
+        script = {"a1": "ok"}
+        seqs = [_iter_events(_git_show("a1"))]
+        for i, command in enumerate(
+            ["git status --short", "git diff", "git log -1", "git branch", "git stash list"],
+            start=2,
+        ):
+            cid = f"c{i}"
+            seqs.append(
+                _iter_events(
+                    tool_use_event(
+                        tool_use_id=cid, tool_name="shell", tool_input={"command": command}
+                    )
+                )
+            )
+            script[cid] = "ok"
+        seqs.append(_iter_events(_git_show("a9")))
+        script["a9"] = "ok"
+
+        events, llm, executor = await _run_turn(config, seqs, script)
+
+        assert len(executor.order) == 7
+        assert _rg_events(events) == []
+        assert _fa_events(events) == []
+        _assert_results(llm, script, {})
+        assert len(llm.stream_calls) == 8, "7 tool iterations plus the closing text reply"
+        assert events[-1].type == "end"

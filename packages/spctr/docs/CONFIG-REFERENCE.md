@@ -44,6 +44,51 @@ SR2 restores the conversation for each session ID from the provenance store, inc
 
 Zulip restores each topic under the original per-agent ID. When that ID has no archive entries, it imports the platform backlog. The REPL and TUI `/load` commands import a transcript into a fresh conversation through `SR2.import_history`. REPL takeover switches to an existing session ID.
 
+### Resuming a Zulip topic from the REPL
+
+A Zulip topic is archived under a session key of the form
+`zulip:<agent_name>:<origin>#<channel_id>#<escaped_topic>`, where the topic is
+URL-escaped. The REPL can take over such a topic and keep the conversation
+alive from the terminal. This section documents operation only: no commands,
+keys, or `/resume` behavior change.
+
+**Two store-access routes, each named for what it costs.**
+
+- *Recommended — zero host change:* run the REPL as the bot's Unix user on the
+  bot's host, e.g. `sudo -u miranda spctr --agent miranda`. The default
+  provenance store path is `~/.spctr/provenance.db`, resolved from the running
+  user's home, and the agent config resolves to the bot's own
+  `~/.sr2/agents/<name>.yaml`, so the bot's store and the bot's agent identity
+  both come for free.
+- *Alternative — point your own config's `provenance_store_path` at the bot's
+  absolute DB path.* This needs cross-user read **and** write permission on the
+  bot's file and directory: a host change (Always ask). The store path is
+  config-resolved only — unlike `SPCTR_MEMORY_DSN`, there is no environment
+  override for it — and `""` disables persistence entirely.
+
+**Same-agent rule.** Zulip conversation keys embed the agent name, and SR2 tags
+each new entry with `meta["author"] = <agent name>`. Run the REPL with the same
+agent config as the bot so authorship stays consistent; route (a) gives this for
+free.
+
+**Sequential-use rule.** The shipped concurrency contract allows one active
+writer per conversation (the sr2-owns-history spec's Concurrency NFR: routing
+gives each conversation one active agent at a time). Simultaneous turns from
+both sides would race on turn-sequence minting and are unsupported. The safe
+pattern: take over in the REPL, talk, then hand back — the bot checks the
+archive head before every turn and rebuilds when the head has moved, so the
+REPL's turns appear in the bot's next reply (spec AC 3).
+
+**Usage.** A bare `/resume` lists archived session keys — raw `zulip:` strings,
+paged with `/resume more` / `/resume back`. `/resume <idx>` selects from the
+latest listing; `/resume <exact-key>` works without any prior listing, since the
+escape makes a key one space-free token. On takeover the line reports the key,
+the restored message count and state, and the replay transcript renders.
+
+The design lives in the sr2-owns-history spec
+(`specs/sr2-owns-history.md`): AC 3 covers the bot's post-REPL rebuild, and the
+Concurrency NFR covers the one-active-writer rule.
+
 ### `agent.tools` (list[ToolConfig])
 
 Built-in tools to register. Each entry:
@@ -65,6 +110,9 @@ Built-in tools to register. Each entry:
 | `name` | `class_path` | Config options |
 |--------|-------------|----------------|
 | `terminal` | `spctr.tools.builtins.terminal.TerminalTool` | `timeout` (int, default: 30) |
+  Also offered under the alias `bash` (same description, arguments and
+  callable) whenever `terminal` is configured — see FR 10 / sr2-215. A config
+  that declares its own `bash` tool keeps that one instead of the alias.
 | `file_read` | `spctr.tools.builtins.file_read.FileReadTool` | `max_bytes` (int, default: 1000000) |
 | `file_write` | `spctr.tools.builtins.file_write.FileWriteTool` | none |
 | `edit` | `spctr.tools.builtins.edit.EditTool` | none |
@@ -89,6 +137,7 @@ Built-in tools to register. Each entry:
 | `repl_handoff_start` | `→ {agent} took over · {frame_id}` | `{agent}`, `{frame_id}` |
 | `repl_handoff_end` | `← {agent} · {status} · {duration}` | `{agent}`, upper-cased `{status}`, `{duration}` as minutes and seconds |
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
+| `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
 ### `agent.mcp_servers` (list[McpServerConfig])
 
@@ -266,6 +315,12 @@ Maximum total tokens across all compiled context layers.
 
 Maximum number of LLM → tool → LLM cycles per turn. Prevents infinite tool-use loops.
 
+### `pipeline.provenance_busy_timeout_ms` (int, default: `5000`)
+
+SQLite `PRAGMA busy_timeout` for the persistent provenance store, in **milliseconds**. Must be nonnegative; negative values fail config validation. Several processes appending to one shared conversation DB wait up to this long for the write lock before erroring.
+
+**Restart required to change.** The pragma is set when the store connects at startup; an already-connected Runtime store keeps its value until the process restarts. There is no reconnect or reconfigure API.
+
 ### `pipeline.history`
 
 The session summarizer records a cumulative checkpoint. SR2 restores the protected opening prompt, the latest valid summary and the remaining messages without executing tools again.
@@ -326,6 +381,34 @@ A summariser subscribed to `token_threshold` or `overflow` compacts on every cro
 | `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
 
 The first user message with real text is never summarised. A previous summary falls inside the next span and is summarised again. Pair this with `models.default.context_safety_ratio` so the provider guard sheds before the endpoint rejects a request.
+
+#### Reasoning retention
+
+Off by default. On a long build the assistant's thinking blocks stay in every subsequent request (`replay_reasoning: true`, the default), which can be a large fraction of the context. A `reasoning_retention` transformer on the layer holding the `session` resolver rewrites prior turns' reasoning after each turn completes (`turn_end`, before the next request is compiled):
+
+- `mode: strip` removes every thinking block from assistant messages; the assistant text and tool calls are unchanged.
+- `mode: summarize` replaces each assistant message's thinking with one user message placed immediately after it — `summary_header`, then an LLM summary of the concatenated thinking, produced by the agent's default model (or the `model` key, which goes through that model's context guard).
+
+Neither mode ever touches tool-call messages, tool results, assistant text or user content. A summary is computed once: the transformer recognises its own `summary_header` output and skips already-summarised messages, so a resumed session rebuilt from history is not re-summarised. On summary failure (call raised, empty text, or a summary not smaller than the thinking) the content is left unchanged and a WARNING names the cause; nothing is retried within the same turn. It composes with the `summarize` compaction transformer — the compactor never edits thinking blocks in place; a fired summary may read thinking text inside the span it compacts.
+
+```yaml
+      transformers:
+        - name: reasoning_retention
+          type: reasoning_retention
+          subscriptions: [{event: turn_end}]
+          config:
+            mode: summarize
+            summary_header: "[Reasoning summary]"
+            summarization_prompt: "Summarise this reasoning concisely in one or two sentences."
+```
+
+| `config` key | Default | Description |
+|--------------|---------|-------------|
+| `mode` | `strip` | `strip` removes thinking blocks; `summarize` replaces them with a headed summary user message |
+| `summary_header` | `"[Reasoning summary]"` | First line of the summary message; also how already-summarised messages are recognised |
+| `summarization_prompt` | `"Summarise this reasoning concisely in one or two sentences."` | System prompt of the summary call (`mode: summarize` only) |
+| `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
+
 
 #### Resolver types
 
@@ -620,6 +703,11 @@ zulip:
   channel_areas:
     "2": ""
   history_restore_limit: 100  # stream mode only: newest messages restored into a cold topic
+  # reply state (stream mode, spctr-86): a placeholder reads working, ended or died — never stale
+  working_footer: ""         # stream mode only: appended to every progress render; {time} = turn start; "" disables
+  ended_message: "✓ turn ended {time} — reply below"  # written when the answer goes out as new messages
+  died_message: "⚠ turn died around {time} (process exited mid-reply)"  # startup reconciliation
+  crash_state_path: null     # stream mode only: in-flight turn record; null disables crash marking
   idle_ttl: 0                # stream mode only: exit 0 after this many idle seconds (0 = never)
   wake_anchor: null          # stream mode only: startup catch-up message id or schedule-<stamp>
   wake_catch_up_limit: 50    # stream mode only: newer messages fetched per channel at wake
@@ -636,6 +724,7 @@ zulip:
   tool_result_error_line: "✖ `{name}` - `{content}`"
   handoff_start_message: "→ {agent} took over ({frame_id})"
   handoff_end_message: "← {agent}: {status} in {duration}"
+  handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
   stop_handoff_message: "⏹ stopped {agent}"
   stop_turn_message: "⏹ stopped"
   stop_idle_message: "nothing running"
@@ -660,6 +749,10 @@ zulip:
 | `idle_ttl` | float | `0` | Stream mode (spc-1136, FR 35): seconds of idle after which the interface stops the process with exit 0 — no admitted inbound message, no turn running and no schedule run in flight the whole time. The clock restarts on every admitted message, at the end of every turn and at the start and end of every schedule run. `0` (the default) never exits on idle; the poll loop runs until stopped. Read from the startup-pinned block (the idle timer is armed at start, before any config reload) — a restart is required to change it. The CLI flag `--idle-ttl` sets the same field for that run only. Direct mode ignores it |
 | `wake_anchor` | str or null | `null` | Stream mode (spc-1136, FR 36): the wake anchor, a message ID or `schedule-<stamp>`. After the queue is registered at startup, a numeric anchor makes the interface fetch that message and the newer messages of the configured channels (every channel when none is configured), bounded by `wake_catch_up_limit` per channel, and feed them in id order through the same admission path the poller uses — a live queue copy of a message id this process already handled is dropped. `schedule-<stamp>` fetches nothing (the schedule engine's own start catch-up runs); a failed fetch logs one error and the process continues on its live queue. `null` (the default) fetches nothing. Read from the startup-pinned block (the wake fetch runs at startup, before any config reload) — a restart is required to change it. The CLI flag `--wake-anchor` sets the same field for that run only. Direct mode ignores it |
 | `wake_catch_up_limit` | int | `50` | Stream mode (spc-1136, FR 36): how many messages newer than the `wake_anchor` the one bounded startup catch-up fetch takes per channel (the `num_after` of that fetch). Read from the startup-pinned block (the wake fetch runs at startup, before any config reload) — a restart is required to change it. Direct mode ignores it |
+| `working_footer` | str | `""` | Stream mode (spctr-86): appended to every progress render of the placeholder so a reply in flight visibly reads working; `{time}` is the turn's local start time. The tail leaves room for the footer so the state line is never cut off. Empty (the default) appends nothing; the final answer never carries the footer. Direct mode ignores it |
+| `ended_message` | str | `"✓ turn ended {time} — reply below"` | Stream mode (spctr-86): written over the placeholder when the turn ended but the answer went out as new messages (the chunked-fallback path), so the placeholder reads ended instead of looking alive; `{time}` is the local time of the write. Unused when the answer replaces the placeholder by edit. Direct mode ignores it |
+| `died_message` | str | `"⚠ turn died around {time} (process exited mid-reply)"` | Stream mode (spctr-86): written over a placeholder left in flight by a process that exited mid-turn (crash reconciliation at startup); `{time}` is the recorded turn start. Only consulted when `crash_state_path` is set. Direct mode ignores it |
+| `crash_state_path` | str or null | `null` | Stream mode (spctr-86): file recording the placeholder ids of turns currently in flight, so the next startup can mark the ones a dead process left behind (entries whose recording pid is still alive are left untouched). `null` — the default — disables crash marking entirely. Read from the startup-pinned block (reconciliation runs at startup) — a restart is required to change it. Direct mode ignores it |
 | `channels` | list[int] | `[]` | Stream mode: channel IDs that may trigger a turn. Empty admits every channel the event queue delivers (every public channel, plus private channels the bot is subscribed to); nonempty admits only the listed IDs. Entries are **integer** IDs — a quoted `"42"` is rejected, and the old ID→area mapping form fails validation |
 | `channel_areas` | dict[str, str] | `{}` | Stream mode: channel ID **written as a string** (`"42"`) to area identity; `""` means explicitly no area. An integer key is rejected. A channel with no key takes its area from its name, as Discord does |
 | `history_restore_limit` | int | `100` | Stream mode (spc-1137, FR 37): how many of a topic's newest messages build a no-archive Session's history when a cold topic is admitted. This account's own messages become assistant turns; every other sender's become user turns prefixed with the sender's name, oldest first. The trigger and any message this process already admitted are excluded by ID. The same bound caps the probe fetch, so a message older than the window is never read, and a fetch that fails to arrive blocks the turn with an explicit reply. Strict positive integer: a string, float, boolean, `0` or negative fails config validation. Direct mode ignores it |
@@ -675,6 +768,7 @@ zulip:
 | `tool_result_error_line` | str | ``"✖ `{name}` - `{content}`"`` | Stream mode: the line a failed tool result appends; same placeholders as `tool_result_ok_line`. Direct mode ignores it |
 | `handoff_start_message` | str | `"→ {agent} took over ({frame_id})"` | Stream mode: posted in the topic when a handoff takes over; `{agent}` and `{frame_id}` are filled from the handoff event. Direct mode ignores it |
 | `handoff_end_message` | str | `"← {agent}: {status} in {duration}"` | Stream mode: posted in the topic when a handoff returns; `{agent}`, `{status}` and the rounded `{duration}` in minutes and seconds are filled from the handoff event. Direct mode ignores it |
+| `handoff_indicator_message` | str | `"⚙ {agent} running · {tool_count} · {elapsed}"` | Stream mode: while a handoff runs, the topic's progress placeholder shows this instead of the caller's own progress; `{agent}` is the running role, `{tool_count}` the forwarded foreign tool events so far, `{elapsed}` the rounded time since the handoff started in minutes and seconds. Reverts to the normal progress render when the handoff returns. Direct mode ignores it |
 | `stop_handoff_message` | str | `"⏹ stopped {agent}"` | Stream mode: reply to `!stop` after cancelling this topic's active handoff. Direct mode ignores it |
 | `stop_turn_message` | str | `"⏹ stopped"` | Stream mode: reply to `!stop` after cancelling this topic's running turn and queued turns. Direct mode ignores it |
 | `stop_idle_message` | str | `"nothing running"` | Stream mode: reply to `!stop` when this topic has no running turn. Direct mode ignores it |
@@ -979,29 +1073,6 @@ created on its platform.
 
 ---
 
-## Dispatch section
-
-Settings for the `spctr dispatch` subcommand (headless single-shot runs).
-Top-level section; defaults change nothing.
-
-```yaml
-dispatch:
-  hang_dump_interval_s: 600.0   # default, seconds
-```
-
-### `dispatch.hang_dump_interval_s` (float, default: `600.0`)
-
-Repeating interval, in seconds, of the dispatch hang-dump watchdog
-(spc-1140): while a turn runs, a SIGALRM-driven `faulthandler` dump of
-every Python thread's stack appends to a file next to the dispatch log
-(`<log stem>.hang-dumps`) every this many seconds, so a CPU-bound hang is
-self-diagnosing. Must be greater than 0. The
-`SPCTR_DISPATCH_HANG_DUMP_INTERVAL` environment variable overrides the
-config value when it holds a positive number (test seam, spc-1175); a
-non-numeric or non-positive env value falls back to this field.
-
----
-
 ## Hooks
 
 Top-level `hooks` maps a lifecycle event name to an ordered list of hook
@@ -1018,11 +1089,13 @@ hooks:
   Stop:
     - command: gmap hook Stop
       interfaces: [zulip]   # optional: run only on these interfaces
+  BrokenToolCall:
+    - command: gmap hook BrokenToolCall
 ```
 
 ### Event keys
 
-Only the four names in `hooks.EVENTS` are accepted as mapping keys; any
+Only the five names in `hooks.EVENTS` are accepted as mapping keys; any
 other key fails config load with an error naming the offending key.
 
 | Event | Emitted | Fires when |
@@ -1030,6 +1103,7 @@ other key fails config load with an error naming the offending key.
 | `SessionStart` | yes | A session is created (`Runtime.new_session`) |
 | `UserPromptSubmit` | yes | At the top of `Session.stream_message`, before the turn runs |
 | `Stop` | yes | At the `turn.complete` point of a turn |
+| `BrokenToolCall` | yes | Once at the end of a turn with a broken call or stray tag; recovered is false when the turn raised `BrokenToolCallError` |
 | `AskUserQuestion` | no — reserved | Never emitted in this increment; accepted as a key only |
 
 ### Hook entry fields
@@ -1046,6 +1120,12 @@ The payload is Claude-compatible:
 background tasks exist) and `"last_assistant_message": <final assistant text
 or null>`.
 
+`BrokenToolCall` carries `session_id`, `hook_event_name`, `interface`,
+`agent`, `model`, `group`, `tool_name`, `recovered`, and `observed` (a
+one-line sentence built from those fields). It never contains text from the
+broken reply or stray tag. Without a configured command, spctr writes only
+the observation log line.
+
 ### Fire-and-forget semantics
 
 Hooks are fire-and-forget: the turn never waits for the chain, never blocks,
@@ -1054,7 +1134,9 @@ be spawned is logged (logger `spctr.hooks`) and neither the turn, the
 session, nor later entries in the chain are affected — hook failures never
 raise. Each entry has a fixed 10 s timeout (`HOOK_TIMEOUT_S`), not
 configurable in increment 1. Hook output is never fed back into the
-conversation: a hook cannot block, rewrite or inject anything.
+conversation: a hook cannot block, rewrite or inject anything. For
+`BrokenToolCall` only, `Runtime.aclose` waits for pending chains before the
+process exits, bounded by the same 10 s per-entry timeout.
 
 ---
 
@@ -1112,6 +1194,7 @@ value the process started with stays in force.
 | `agent.mcp_servers` | Each server owns a connected transport; `stdio` owns a subprocess |
 | `memory_store_dsn` | Backs a connection opened once at startup |
 | `provenance_store_path` | Backs a connection opened once at startup |
+| `pipeline.provenance_busy_timeout_ms` | The pragma is set on the store's connection at startup; no reconnect API exists |
 | `discord.token` | The gateway session was opened with it |
 | `zulip.zuliprc`, `zulip.api_url` | The transport, registered event queue and Session identities were built from them |
 | `zulip.idle_ttl`, `zulip.wake_anchor`, `zulip.wake_catch_up_limit` | The idle timer and the wake fetch are armed from the startup-pinned block before any config reload |

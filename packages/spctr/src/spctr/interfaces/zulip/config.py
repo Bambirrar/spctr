@@ -148,6 +148,26 @@ class ZulipConfig(BaseModel):
             scanned to seed an unrecorded topic's owner — the most recent
             bot mention in that window, else ``unowned``. Strict positive
             integer.
+        working_footer: Stream mode (spctr-86): appended to every progress
+            render of the placeholder so a reply in flight visibly reads
+            working; ``{time}`` is the turn's local start time. Empty —
+            the default — appends nothing; the final answer never
+            carries the footer.
+        ended_message: Stream mode (spctr-86): written over the placeholder
+            when the turn ended but the answer went out as new messages
+            (the chunked-fallback path), so the placeholder reads ended
+            instead of looking alive; ``{time}`` is the local time of the
+            write. When the answer replaces the placeholder by edit this
+            template is unused.
+        died_message: Stream mode (spctr-86): written over a placeholder
+            left in flight by a process that exited mid-turn (spctr-86
+            crash reconciliation); ``{time}`` is the recorded turn start.
+        crash_state_path: Stream mode (spctr-86): file recording the
+            placeholder ids of turns currently in flight, so the next
+            startup can mark the ones a dead process left behind.
+            ``None`` — the default — disables crash marking entirely;
+            set a path (for example ``~/.sr2/state/zulip-turns.json``)
+            to enable.
     """
     model_config = ConfigDict(strict=True)
 
@@ -174,6 +194,8 @@ class ZulipConfig(BaseModel):
     tool_result_error_line: str = "✖ `{name}` - `{content}`"
     handoff_start_message: str = "→ {agent} took over ({frame_id})"
     handoff_end_message: str = "← {agent}: {status} in {duration}"
+    # spctr-44: replaces the placeholder text while a handoff runs.
+    handoff_indicator_message: str = "⚙ {agent} running · {tool_count} · {elapsed}"
     stop_handoff_message: str = "⏹ stopped {agent}"
     stop_turn_message: str = "⏹ stopped"
     stop_idle_message: str = "nothing running"
@@ -197,6 +219,14 @@ class ZulipConfig(BaseModel):
     # Owner seed (spc-1137, FR 38): the newest messages of an unrecorded
     # topic scanned for the owner's most recent bot mention.
     owner_window: int = 50
+    # Reply state (stream mode, spctr-86): a placeholder always reads
+    # exactly one of working (footer on every progress render), ended
+    # (explicit edit on the fallback path) or died (startup
+    # reconciliation of a dead process's in-flight turns).
+    working_footer: str = ""
+    ended_message: str = "✓ turn ended {time} — reply below"
+    died_message: str = "⚠ turn died around {time} (process exited mid-reply)"
+    crash_state_path: str | None = None
 
     @field_validator("history_restore_limit", "owner_window")
     @classmethod
@@ -268,24 +298,20 @@ def admits_human_trigger(
 def mentions_bot(
     content: str, *, full_name: str | None, user_id: int | None
 ) -> bool:
-    """True when raw Markdown *content* mentions the bot by name (spc-1013).
+    """True when raw Markdown *content* mentions the bot (spc-1013, spc-1085).
 
     Event content is raw Markdown, so a mention is literal text. The bot is
     mentioned by ``@**<full_name>**``, ``@**<full_name>|<user_id>**`` or the
-    silent ``@_**…**`` form of either, matched exactly: a wildcard mention
+    silent ``@_**…**`` form of either. One parser
+    (:func:`_realm_mention_targets`) and one ID-first resolution rule
+    (:func:`_resolves_to_self`) decide it: a wildcard mention
     (``@**all**``, ``@**everyone**``, ...) names no user and never matches,
     and a name that only starts with the bot's name (``@**Mirandas**``) is
     not a mention.
     """
-    if not full_name:
-        return False
-    names = [full_name]
-    if user_id is not None:
-        names.append(f"{full_name}|{user_id}")
     return any(
-        f"{prefix}**{name}**" in content
-        for prefix in ("@", "@_")
-        for name in names
+        _resolves_to_self(name, target_id, full_name=full_name, user_id=user_id)
+        for name, target_id in _realm_mention_targets(content)
     )
 
 
@@ -299,33 +325,43 @@ _WILDCARD_MENTION_NAMES = frozenset(
 )
 
 
-def _realm_mention_targets(
-    content: str, *, full_name: str | None, user_id: int | None
-) -> Iterator[tuple[str, int | None]]:
-    """Yield ``(name, id-or-None)`` per realm-mention operand in *content*
-    that is neither a wildcard nor this bot (spc-1071).
+def _realm_mention_targets(content: str) -> Iterator[tuple[str, int | None]]:
+    """Yield ``(name, id-or-None)`` per realm-mention operand in *content*.
 
-    Classification is by mention SYNTAX alone: every ``@**X**`` /
-    ``@_**X**`` operand ``X`` (``<name>`` or ``<name>|<id>``) yields its
-    display name and parsed ``|id`` unless it is a wildcard name
-    (``all``/``everyone``/``channel``/``stream``/``topic`` — names no
-    user) or resolves to this bot exactly as :func:`mentions_bot`
-    resolves it — ``X == full_name`` or ``X == full_name|user_id`` — so
-    the two functions can never disagree. User-group syntax
-    (``@*group*``, single asterisks) and plain typed ``@name`` are not
-    realm mentions and never match.
+    THE parser (spc-1085): every ``@**X**`` / ``@_**X**`` operand ``X``
+    (``<name>`` or ``<name>|<id>``) yields its display name and parsed
+    ``|id`` — unless it is a wildcard name
+    (``all``/``everyone``/``channel``/``stream``/``topic``, which names no
+    user). User-group syntax (``@*group*``, single asterisks) and plain
+    typed ``@name`` are not realm mentions and never match. Whether a
+    yielded target is this bot is :func:`_resolves_to_self`'s one rule,
+    shared by all three public helpers.
     """
     for match in _REALM_MENTION_RE.finditer(content):
         target = match.group(1)
         name, sep, suffix = target.partition("|")
         if name in _WILDCARD_MENTION_NAMES:
             continue
-        if full_name and (
-            target == full_name
-            or (user_id is not None and target == f"{full_name}|{user_id}")
-        ):
-            continue
         yield name, int(suffix) if sep and suffix.isdigit() else None
+
+
+def _resolves_to_self(
+    name: str,
+    target_id: int | None,
+    *,
+    full_name: str | None,
+    user_id: int | None,
+) -> bool:
+    """THE self-resolution rule (spc-1085): the ID wins when present.
+
+    A target with a ``|id`` resolves to this bot iff ``id == user_id`` —
+    the display name is ignored, so a stale name with the own ID is still
+    self and the own name with a foreign ID is not. Without an ID the name
+    must equal ``full_name`` exactly.
+    """
+    if target_id is not None:
+        return user_id is not None and target_id == user_id
+    return bool(full_name) and name == full_name
 
 
 def mentions_other(
@@ -338,9 +374,8 @@ def mentions_other(
     well as another bot's — the OPENER rule (spc-1071).
     """
     return any(
-        _realm_mention_targets(
-            content, full_name=full_name, user_id=user_id
-        )
+        not _resolves_to_self(name, target_id, full_name=full_name, user_id=user_id)
+        for name, target_id in _realm_mention_targets(content)
     )
 
 
@@ -354,22 +389,25 @@ def mentions_other_bot(
 ) -> bool:
     """True when *content* mentions a realm identity that is ANOTHER BOT.
 
-    The later-message hand-over rule (spc-1071, dec: dec-713):
+    The later-message hand-over rule (spc-1071, dec: dec-713, spc-1085):
     a mention target counts when its ``|id`` is a registered bot other
-    than this one (``bot_ids`` minus ``user_id`` itself) or its name is
-    a registered bot name (``bot_names``; the own name is already out by
-    the shared target rule). A human mention is never a hand-over.
+    than this one (``bot_ids`` minus ``user_id`` itself) or — only when
+    the target carries no ID — its name is a registered bot name
+    (``bot_names``). The ID wins: a target with a foreign ID never
+    resolves by name alone, and a target resolving to this bot by
+    :func:`_resolves_to_self` is already out. A human mention is never a
+    hand-over.
     """
-    for name, target_id in _realm_mention_targets(
-        content, full_name=full_name, user_id=user_id
-    ):
-        if name in bot_names:
-            return True
+    for name, target_id in _realm_mention_targets(content):
+        if _resolves_to_self(name, target_id, full_name=full_name, user_id=user_id):
+            continue
         if (
             target_id is not None
             and target_id != user_id
             and target_id in bot_ids
         ):
+            return True
+        if target_id is None and name in bot_names:
             return True
     return False
 

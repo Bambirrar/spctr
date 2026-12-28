@@ -32,10 +32,16 @@ import contextlib
 import json
 import logging
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
-from spctr.schedules.agent import AgentResult, run_agent_dispatch, split_message
+from spctr.schedules.agent import (
+    AgentResult,
+    resolve_dispatch_executable,
+    run_agent_dispatch,
+    split_message,
+)
 from spctr.schedules.command import CommandResult, run_command
 from spctr.schedules.cron import CronSpec, parse_cron
 from spctr.schedules.store import (
@@ -152,6 +158,13 @@ class ScheduleEngine:
 
     async def start(self) -> None:
         """Catch up missed runs, recover crashed runs, start the polling task."""
+        dispatch_path, tried = resolve_dispatch_executable()
+        if len(tried) == 1 and not Path(dispatch_path).is_file():
+            logger.warning(
+                "agent schedule dispatch executable is missing: agent=%s path=%s",
+                self._name,
+                dispatch_path,
+            )
         await self._recover()
         await self._catch_up()
         self._task = asyncio.ensure_future(self._run())

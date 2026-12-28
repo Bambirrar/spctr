@@ -44,6 +44,7 @@ from spctr.interfaces.zulip.client import (
 )
 from spctr.interfaces.zulip.config import (
     bot_names_from_registration,
+    mentions_bot,
     mentions_other,
     mentions_other_bot,
 )
@@ -805,7 +806,7 @@ async def test_human_opener_topic_reclaim_via_dispatch():
     pytest.param("@**EDI** hi", False, id="self-name"),
     pytest.param("@**EDI|101** hi", False, id="self-name-id"),
     pytest.param("@_**EDI** hi", False, id="self-silent"),
-    pytest.param("@**Anything|101** hi", True, id="stale-name-own-id"),
+    pytest.param("@**Anything|101** hi", False, id="stale-name-own-id"),
     pytest.param("@**all** hi", False, id="wildcard-all"),
     pytest.param("@**everyone** hi", False, id="wildcard-everyone"),
     pytest.param("@**channel** hi", False, id="wildcard-channel"),
@@ -1077,3 +1078,85 @@ async def test_ac1_concurrent_failure_still_single_fetch_and_retries():
     await _settle(edi)
     assert client.seed_calls == [_key(), _key()]
     assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+
+
+# ---------------------------------------------------------------------------
+# spc-1085 — one realm-mention parser behind mentions_bot and the ownership
+# helpers (AC1–AC3). Case table: bot = EDI (id 101), Miranda = 102.
+# AC2: the ID wins when present — resolves to self iff id == own user_id,
+# else name equals full_name exactly.
+# ---------------------------------------------------------------------------
+
+
+def _mention_results(content: str) -> dict[str, bool]:
+    """All three public helpers from EDI's view (bot_ids = {101, 102})."""
+    return {
+        "bot": mentions_bot(content, full_name=EDI_NAME, user_id=EDI_ID),
+        "other": mentions_other(content, full_name=EDI_NAME, user_id=EDI_ID),
+        "other_bot": mentions_other_bot(
+            content, full_name=EDI_NAME, user_id=EDI_ID,
+            bot_ids={EDI_ID, MIRANDA_ID},
+            bot_names={EDI_NAME, MIRANDA_NAME},
+        ),
+    }
+
+
+# AC2-r1: @**EDI|999** — own name, foreign id (999 not a bot): the ID wins
+# over the own name. Not self, but still an other-target; not a sibling bot.
+def test_ac2_r1_own_name_foreign_id_resolves_neither_self_nor_sibling():
+    results = _mention_results("@**EDI|999** hi")
+    assert results["bot"] is False
+    assert results["other"] is True
+    assert results["other_bot"] is False
+
+
+# AC2-r2: @**Anything|101** — stale name, own id: the ID wins over the name.
+def test_ac2_r2_stale_name_own_id_resolves_to_self():
+    results = _mention_results("@**Anything|101** hi")
+    assert results["bot"] is True
+    assert results["other"] is False
+
+
+# AC2-r3: @**Miranda|102** — a sibling bot by ID is still a claim.
+def test_ac2_r3_sibling_bot_by_id_is_a_claim():
+    results = _mention_results("@**Miranda|102** take it")
+    assert results["other_bot"] is True
+
+
+# AC1-r1: silent-form parity — @**EDI** and @_**EDI|101** both resolve self.
+@pytest.mark.parametrize("content", ["@**EDI** hi", "@_**EDI|101** hi"])
+def test_ac1_r1_bare_and_silent_self_forms_resolve_to_self(content):
+    results = _mention_results(content)
+    assert results["bot"] is True
+    assert results["other"] is False
+    assert results["other_bot"] is False
+
+
+# AC1-r2: wildcards, user groups and plain typed @ are never targets.
+@pytest.mark.parametrize("content", [
+    "@**all** hi",
+    "@*ops-team* hi",
+    "plain @edi hi",
+])
+def test_ac1_r2_wildcard_user_group_and_typed_at_are_no_targets(content):
+    results = _mention_results(content)
+    assert results == {"bot": False, "other": False, "other_bot": False}
+
+
+# AC3-r1: the two G-recorded edge cases, pinned as named rows.
+def test_ac3_own_name_foreign_id_not_self_not_sibling_by_name():
+    """@**EDI|999** (own name, foreign id) resolves neither to self nor to
+    a sibling bot by name alone — the foreign ID wins over the own name."""
+    results = _mention_results("@**EDI|999** hi")
+    assert results["bot"] is False
+    assert results["other_bot"] is False
+    assert results["other"] is True
+
+
+def test_ac3_stale_name_own_id_resolves_to_self():
+    """@**Anything|101** (stale name, own id) resolves to self — the own ID
+    wins over the stale name in all three helpers."""
+    results = _mention_results("@**Anything|101** hi")
+    assert results["bot"] is True
+    assert results["other"] is False
+    assert results["other_bot"] is False

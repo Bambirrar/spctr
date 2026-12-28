@@ -67,7 +67,7 @@ class ModelConfig(BaseModel):
     # obsidian-pt2k.1: total token ceiling (input estimate + requested
     # output, in llm-relay's estimate units) the serving endpoint accepts.
     # Set it to the largest node's context minus headroom (e.g. 229000 for
-    # the qwen3.8 mesh's 229376). None disables the guard: overlong requests
+    # the relay mesh's 229376). None disables the guard: overlong requests
     # go out and die on the endpoint's 400 as before.
     context_limit: int | None = Field(default=None, gt=0)
     # Fraction of context_limit the proactive guard sheds against
@@ -337,23 +337,6 @@ class ContinuityConfig(BaseModel):
     situation_sources: list[SituationSourceConfig] = []
 
 
-class DispatchConfig(BaseModel):
-    """Dispatch-watchdog settings (spc-1175).
-
-    Attributes:
-        hang_dump_interval_s: Repeating interval of the ``spctr dispatch``
-            hang-dump watchdog (spc-1140): while a turn runs, a
-            SIGALRM-driven faulthandler dump of every Python thread
-            appends to a file next to the dispatch log every this many
-            seconds, so a CPU-bound hang is self-diagnosing. The
-            ``SPCTR_DISPATCH_HANG_DUMP_INTERVAL`` environment variable
-            overrides it when set to a positive number (test seam);
-            otherwise invalid env values fall back to this value.
-    """
-
-    hang_dump_interval_s: float = Field(default=600.0, gt=0)
-
-
 class ResumeConfig(BaseModel):
     """Restore-failed reply notice (spctr-47).
 
@@ -424,10 +407,11 @@ class SpctrConfig(BaseModel):
         ),
     )
     continuity: ContinuityConfig = ContinuityConfig()
-    dispatch: DispatchConfig = Field(default_factory=DispatchConfig)
     repl_handoff_start: str = "→ {agent} took over · {frame_id}"
     repl_handoff_end: str = "← {agent} · {status} · {duration}"
     repl_handoff_stop: str = "⏹ Stopping {agent}…"
+    # spctr-44: persistent line in the streaming frame while a handoff runs.
+    repl_handoff_indicator: str = "{agent} running · {frame_id} · {elapsed}"
     discord: DiscordConfig | None = None
     zulip: ZulipConfig | None = None
     provenance_store_path: str | None = Field(

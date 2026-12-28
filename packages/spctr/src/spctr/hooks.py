@@ -24,7 +24,7 @@ logger = logging.getLogger("spctr.hooks")
 #: Known lifecycle event names. ``AskUserQuestion`` is accepted as reserved
 #: (valid in config) but never emitted in this increment.
 EVENTS: frozenset[str] = frozenset(
-    {"SessionStart", "UserPromptSubmit", "Stop", "AskUserQuestion"}
+    {"SessionStart", "UserPromptSubmit", "Stop", "BrokenToolCall", "AskUserQuestion"}
 )
 
 #: Fixed per-entry timeout in seconds (NFR: not configurable in increment 1).

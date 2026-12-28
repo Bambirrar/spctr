@@ -278,9 +278,15 @@ class TestExecution:
         assert HOOK_TIMEOUT_S == 10.0
 
     def test_events_frozenset(self):
-        """EVENTS is exactly the four known event names."""
+        """EVENTS is exactly the five known event names."""
         assert EVENTS == frozenset(
-            {"SessionStart", "UserPromptSubmit", "Stop", "AskUserQuestion"}
+            {
+                "SessionStart",
+                "UserPromptSubmit",
+                "Stop",
+                "BrokenToolCall",
+                "AskUserQuestion",
+            }
         )
 
     async def test_d1_r1_unserialisable_payload_logged_never_raises(

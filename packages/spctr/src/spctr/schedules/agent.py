@@ -14,6 +14,8 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -106,6 +108,41 @@ def log_dir_for(agent: str, now: datetime | None = None) -> Path:
 DispatchRunner = Callable[..., Awaitable[AgentResult]]
 
 
+def resolve_dispatch_executable(
+    *, executable: str | None = None, path: str | None = None
+) -> tuple[str, list[str]]:
+    """Resolve the ``spctr dispatch`` executable and record candidates tried.
+
+    The console script beside the daemon's interpreter is preferred. PATH is
+    consulted only when that sibling is not an existing file. When neither
+    candidate resolves, the first candidate is returned for diagnostics.
+    """
+    sibling = Path(executable or sys.executable).with_name("spctr")
+    tried = [str(sibling)]
+    if sibling.is_file():
+        return str(sibling), tried
+
+    resolved = shutil.which(
+        "spctr", path=path if path is not None else os.environ.get("PATH")
+    )
+    if resolved:
+        tried.append(resolved)
+        return resolved, tried
+    return str(sibling), tried
+
+
+def _unresolved_dispatch_message(sibling: str, path_lookup: bool) -> str:
+    second_clause = (
+        "PATH lookup for 'spctr' returned nothing"
+        if path_lookup
+        else "no PATH entry for 'spctr'"
+    )
+    return (
+        f"spctr dispatch executable not found: no sibling spctr at {sibling}; "
+        f"{second_clause}"
+    )
+
+
 async def run_agent_dispatch(
     agent_name: str,
     instruction: str,
@@ -147,8 +184,27 @@ async def run_agent_dispatch(
         os.close(out_fd)  # we just need the path; dispatch writes to it
 
         try:
+            executable, tried = resolve_dispatch_executable()
+            if len(tried) == 1 and not Path(tried[0]).is_file():
+                sibling = tried[0]
+                path_lookup = bool(os.environ.get("PATH"))
+                message = _unresolved_dispatch_message(sibling, path_lookup)
+                logger.error(
+                    "agent schedule dispatch failed: agent=%s %s; tried=%s",
+                    agent_name,
+                    message,
+                    ", ".join(tried),
+                )
+                return AgentResult(
+                    status="error",
+                    message=message,
+                    exit_code=None,
+                    duration_s=0.0,
+                    log_path=str(log_path),
+                )
+
             cmd = [
-                "spctr", "dispatch",
+                executable, "dispatch",
                 "--agent", agent_name,
                 "--prompt-file", prompt_file.name,
                 "--timeout", str(timeout),

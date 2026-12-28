@@ -1,19 +1,18 @@
-"""spc-1140: dispatch self-diagnosis on a stall.
+"""spc-1140: dispatch names the busy thread when a turn times out.
 
-AC1: a SIGALRM-repeating faulthandler dump lands in a file next to the
-     dispatch log while a deliberately CPU-spinning fake turn runs.
 AC2: on a forced timeout, the log carries a thread-CPU table showing the
      spinner.
 AC3: a normal (non-hanging) dispatch writes the identical envelope shape
      and exit codes.
-AC4: the repeating dump is cancelled on clean exit (no stray dumps after
-     the turn ends).
+
+spctr-94: the repeating faulthandler dump that shipped with spc-1140 is
+gone, because it crashed the process when it fired on a busy interpreter.
 
 No test here makes a model call: the "turn" is a fake agent whose awaited
 turn either finishes at once or never resolves, plus a real CPU-spinning
 thread. The subprocess tests drive the real CLI end-to-end with
 ``spctr.dispatch.Agent`` replaced by a test stub imported at interpreter
-startup; the in-process tests cover the watchdog helpers directly.
+startup; the in-process tests cover the CPU-table helpers directly.
 """
 from __future__ import annotations
 
@@ -26,165 +25,16 @@ import threading
 import time
 from pathlib import Path
 
-import pytest
 
+from spctr.cli import resolve_config
 from spctr.dispatch import (
     DispatchEnvelope,
     STATUS_EXIT_CODES,
-    _hang_dump_file,
-    _hang_dump_interval,
     _thread_cpu_snapshots,
     _thread_cpu_table,
-    arm_hang_dump,
-    cancel_hang_dump,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-# The env knob the tests use to shrink the 600 s repeating-dump interval
-# to a sub-second one without touching the CLI surface.
-HANG_DUMP_INTERVAL_ENV = "SPCTR_DISPATCH_HANG_DUMP_INTERVAL"
-
-
-# ---------------------------------------------------------------------------
-# Unit: the config value is the default; the env seam overrides it
-# ---------------------------------------------------------------------------
-
-
-def test_hang_dump_interval_config_default_flips_with_env(monkeypatch):
-    """spc-1175 AC1/AC2 seam: no env -> the config value; env set and
-    parseable-positive -> the env value."""
-    monkeypatch.delenv(HANG_DUMP_INTERVAL_ENV, raising=False)
-    assert _hang_dump_interval(600.0) == 600.0
-    monkeypatch.setenv(HANG_DUMP_INTERVAL_ENV, "2.5")
-    assert _hang_dump_interval(600.0) == 2.5
-    # A different config value flows when env is absent.
-    monkeypatch.delenv(HANG_DUMP_INTERVAL_ENV, raising=False)
-    assert _hang_dump_interval(12.5) == 12.5
-
-
-def test_hang_dump_interval_bad_env_falls_back_to_config(monkeypatch):
-    """Non-numeric or non-positive env values fall back to the CONFIG
-    value (not a module constant — AC4) rather than crash the dispatch."""
-    for bad in ("not-a-number", "0", "-3"):
-        monkeypatch.setenv(HANG_DUMP_INTERVAL_ENV, bad)
-        assert _hang_dump_interval(33.0) == 33.0
-        assert _hang_dump_interval(600.0) == 600.0
-
-
-def test_hang_dump_file_sits_next_to_the_dispatch_log(tmp_path, monkeypatch):
-    monkeypatch.setenv("SPCTR_DISPATCH_LOG", str(tmp_path / "logs" / "spctr-dispatch.log"))
-    assert _hang_dump_file() == tmp_path / "logs" / "spctr-dispatch.hang-dumps"
-
-
-# ---------------------------------------------------------------------------
-# AC1: repeating dump lands in the dump file while a thread spins
-# ---------------------------------------------------------------------------
-
-
-# AC1 runs the watchdog helpers in a CHILD process: pytest itself arms
-# the single process-wide faulthandler timer, and stacking arming/cancel
-# against it inside the test process makes the check racy. The child
-# imports the real spctr.dispatch, runs the busy-interpreter scenario
-# (CPU-spinner thread + event-loop thread, like the incident), and
-# asserts the dump content itself; the parent re-verifies the file.
-_AC1_CHILD_SCRIPT = """
-import asyncio
-import threading
-import time
-
-from spctr.dispatch import arm_hang_dump, cancel_hang_dump, _hang_dump_file
-
-stop = threading.Event()
-
-
-def _spin():
-    while not stop.is_set():
-        _ = sum(range(1000))
-
-
-def _fake_turn():
-    asyncio.run(asyncio.Event().wait())
-
-
-spinner = threading.Thread(target=_spin, name="ac1spin", daemon=True)
-spinner.start()
-turn = threading.Thread(target=_fake_turn, name="ac1turn", daemon=True)
-turn.start()
-time.sleep(0.2)
-
-assert arm_hang_dump(1.0) is True, "arm_hang_dump failed"
-time.sleep(2.6)
-cancel_hang_dump()
-
-dump_file = _hang_dump_file()
-text = dump_file.read_text(encoding="utf-8", errors="replace")
-assert "_spin" in text, "no spinner frame in the dump"
-assert "selectors.py" in text, "no event-loop frame in the dump"
-assert text.count("Timeout (") >= 2, "the dump did not repeat"
-
-# Cancel sticks: size stable over 2.6s (>2x the 1s interval).
-size_a = dump_file.stat().st_size
-time.sleep(2.6)
-assert dump_file.stat().st_size == size_a, "stray dump after cancel"
-stop.set()
-print("AC1-OK")
-"""
-
-
-def test_ac1_repeating_dump_lands_next_to_log_during_spin(
-    tmp_path, monkeypatch
-):
-    """A SIGALRM-repeating faulthandler dump fires while a CPU-bound fake
-    turn runs and lands in a file next to the dispatch log, carrying real
-    per-thread Python stacks; it repeats, and the cancel stops it.
-
-    Red-under-base: arm_hang_dump and _hang_dump_file do not exist at
-    base f8526d5 — the child's import fails and this test fails there.
-    """
-    log_dir = tmp_path / "logs"
-    log_dir.mkdir()
-    monkeypatch.setenv("SPCTR_DISPATCH_LOG", str(log_dir / "spctr-dispatch.log"))
-    monkeypatch.setenv(HANG_DUMP_INTERVAL_ENV, "1")
-
-    result = subprocess.run(
-        [sys.executable, "-c", _AC1_CHILD_SCRIPT],
-        capture_output=True,
-        text=True,
-        timeout=90,
-        env={k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"},
-    )
-    assert result.returncode == 0, (
-        f"child exit {result.returncode}\nstdout: {result.stdout[-2000:]}\n"
-        f"stderr: {result.stderr[-2000:]}"
-    )
-    assert result.stdout.strip() == "AC1-OK"
-
-    dump_file = log_dir / "spctr-dispatch.hang-dumps"
-    text = dump_file.read_text(encoding="utf-8", errors="replace")
-    # Real per-thread stacks of the busy interpreter: the spin target and
-    # the event loop's selector both appear.
-    assert "_spin" in text, text[-2000:]
-    assert "selectors.py" in text, text[-2000:]
-    # Repeating: 1 s interval over a ~2.6 s busy window.
-    assert text.count("Timeout (") >= 2, f"expected a REPEATING dump:\n{text[-2000:]}"
-    # Next to the dispatch log, not inside it.
-    log_file = log_dir / "spctr-dispatch.log"
-    assert dump_file == log_file.with_name(log_file.stem + ".hang-dumps")
-    if log_file.exists():
-        assert "Thread 0x" not in log_file.read_text(encoding="utf-8", errors="replace")
-
-
-def test_arm_then_cancel_is_quiet_noop(tmp_path, monkeypatch):
-    """cancel_hang_dump must not raise when nothing is armed (AC4's
-    guard: the CLI returns before arming on a config error, and the
-    finally-path cancel must tolerate a second call)."""
-    monkeypatch.setenv("SPCTR_DISPATCH_LOG", str(tmp_path / "d.log"))
-    cancel_hang_dump()  # never armed: must be a quiet no-op
-    arm_hang_dump(1.0)  # 1 s interval; the point of the test is cancel silence
-    cancel_hang_dump()  # armed then cancelled: also quiet
-    cancel_hang_dump()  # cancelled twice: still quiet
-
 
 # ---------------------------------------------------------------------------
 # AC2: forced timeout logs a thread-CPU table naming the spinner
@@ -251,8 +101,7 @@ def test_ac2_forced_timeout_logs_thread_cpu_table(tmp_path, monkeypatch):
 
     # The real _dispatch_async reads Agent/SingleShotInterface as module
     # globals; patch them for this test only (monkeypatch restores the
-    # originals at teardown). The watchdog is NOT patched: arming/cancel
-    # is cheap and the test asserts neither.
+    # originals at teardown).
     monkeypatch.setattr(dispatch, "Agent", _StubAgent)
     monkeypatch.setattr(dispatch, "SingleShotInterface", _StubInterface)
 
@@ -368,13 +217,13 @@ def test_thread_cpu_snapshots_reads_real_deltas():
 
 
 # ---------------------------------------------------------------------------
-# AC3 + AC4 + AC2 (end-to-end): real CLI subprocess, stubbed turn
+# AC3 + AC2 (end-to-end): real CLI subprocess, stubbed turn
 # ---------------------------------------------------------------------------
 
 
 # A startup stub (imported via `python -m sitecustomize` before spctr)
 # that replaces the Agent class dispatch builds. The turn either finishes
-# at once (AC3/AC4) or never resolves (AC2 e2e); a pure-Python spinner
+# at once (AC3) or never resolves (AC2 e2e); a pure-Python spinner
 # sibling keeps the interpreter fully busy, like the incident.
 _STUB_AGENT_TEMPLATE = """
 import asyncio
@@ -435,7 +284,7 @@ def _stub_env(home: Path, workdir: Path, **extra: str) -> dict[str, str]:
     )
     # The site module imports sitecustomize from sys.path at startup,
     # before __main__ — putting the stub dir first replaces Agent before
-    # dispatch.run_dispatch can arm anything, exactly once per process.
+    # dispatch.run_dispatch runs, exactly once per process.
     env["PYTHONPATH"] = str(stub_dir)
     env.update(extra)
     return env
@@ -495,25 +344,24 @@ def _child_cli() -> list[str]:
     return [sys.executable, "-m", "spctr.cli", "dispatch"]
 
 
-def test_ac3_ac4_cli_stubbed_turn_envelope_and_no_stray_dumps(tmp_path):
+def test_ac3_cli_stubbed_turn_envelope_and_no_thread_dump(tmp_path):
     """AC3: a clean (non-hanging) dispatch through the real CLI writes the
-    identical envelope shape and exit code (done/0); the watchdog does not
-    alter the envelope.
-    AC4: after the process exits, no dump arrives for 3 s (>1.5x the 2 s
-    repeating interval): the cancel on clean exit stuck.
+    identical envelope shape and exit code (done/0).
+
+    spctr-94: it writes no thread dump, even with the retired interval
+    variable still set in the environment.
     """
     home = _write_isolated_home(tmp_path)
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     log_file = log_dir / "spctr-dispatch.log"
-    dump_file = log_dir / "spctr-dispatch.hang-dumps"
     out_file = tmp_path / "result.json"
 
     env = _stub_env(
         home,
         tmp_path,
         SPCTR_DISPATCH_LOG=str(log_file),
-        HANG_DUMP_INTERVAL_ENV="2",  # short: any stray dump shows quickly
+        SPCTR_DISPATCH_HANG_DUMP_INTERVAL="0.01",
     )
 
     proc = subprocess.run(
@@ -556,17 +404,7 @@ def test_ac3_ac4_cli_stubbed_turn_envelope_and_no_stray_dumps(tmp_path):
     # stdout stays clean with --out (existing contract).
     assert proc.stdout.strip() == ""
 
-    # AC4: the turn ends in well under the 2 s interval, so the dump file
-    # should not even exist; if a dump fired before the cancel, its size
-    # must be stable across 3 s post-exit (no dumps after the turn ends).
-    time.sleep(3.0)
-    if dump_file.exists():
-        size_before = dump_file.stat().st_size
-        time.sleep(2.5)
-        size_after = dump_file.stat().st_size
-        assert size_before == size_after, (
-            f"stray dump after clean exit: file grew {size_before} -> {size_after}"
-        )
+    assert list(log_dir.glob("*.hang-dumps")) == []
 
 
 def test_ac2_cli_forced_timeout_envelope_table_and_log_order(tmp_path):
@@ -588,7 +426,6 @@ def test_ac2_cli_forced_timeout_envelope_table_and_log_order(tmp_path):
         home,
         tmp_path,
         SPCTR_DISPATCH_LOG=str(log_file),
-        HANG_DUMP_INTERVAL_ENV="2",
         SPCTR_TEST_TURN_TIMEOUT="1",
     )
 
@@ -645,15 +482,15 @@ def _parse_table_rows(text: str) -> list[tuple[str, int, int]]:
     return rows
 
 
-def test_watchdog_degrades_when_dump_file_unwritable(tmp_path):
-    """Where the dump file cannot be created, arm_hang_dump returns False
-    and the dispatch still runs — self-diagnosis is best-effort, never a
-    new way to crash before the turn."""
-    monkey_log = tmp_path / "blocker"
-    monkey_log.write_text("")  # a FILE where the log dir would be
-    os.environ["SPCTR_DISPATCH_LOG"] = str(monkey_log / "sub" / "d.log")
-    try:
-        assert arm_hang_dump(600.0) is False
-        cancel_hang_dump()
-    finally:
-        del os.environ["SPCTR_DISPATCH_LOG"]
+def test_config_with_retired_dispatch_block_still_loads(tmp_path):
+    """spctr-94: deployed configs still carry ``dispatch:
+    hang_dump_interval_s``; it is ignored, never a config error."""
+    home = _write_isolated_home(tmp_path)
+    agent_file = home / "agents" / "watchdog.yaml"
+    agent_file.write_text(
+        agent_file.read_text(encoding="utf-8")
+        + "\ndispatch:\n  hang_dump_interval_s: 86400\n",
+        encoding="utf-8",
+    )
+    config = resolve_config(agent_file, cwd=tmp_path, env={"SR2_HOME": str(home)})
+    assert config.agent.name == "watchdog"
