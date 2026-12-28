@@ -170,6 +170,113 @@ class TestUnconditionedLayers:
         assert result.request.system is not None
 
 
+class TestValueMatchConditions:
+    """`key=v1|v2` — active iff the key's value is in the set (spctr-132)."""
+
+    def test_active_when_value_in_set(self):
+        layer = make_layer(
+            condition="model=glm-5.3|glm-or",
+            run_context_provider=lambda: {"model": "glm-5.3"},
+        )
+
+        assert layer.is_active() is True
+
+    def test_inactive_when_value_not_in_set(self):
+        layer = make_layer(
+            condition="model=glm-5.3|glm-or",
+            run_context_provider=lambda: {"model": "default"},
+        )
+
+        assert layer.is_active() is False
+
+    @pytest.mark.asyncio
+    async def test_excluded_layer_fires_no_resolvers(self):
+        layer = make_layer(
+            condition="model=glm-5.3",
+            run_context_provider=lambda: {"model": "default"},
+        )
+
+        engine = PipelineEngine(layers=[layer], token_counter=CharacterTokenCounter())
+        result = await run_engine(engine, [])
+
+        assert result.request.system is None
+        assert layer.resolvers[0].execution_count == 0
+
+    def test_inactive_when_key_missing(self):
+        layer = make_layer(
+            condition="model=glm-5.3",
+            run_context_provider=lambda: {"area": "x"},
+        )
+
+        assert layer.is_active() is False
+
+    def test_inactive_on_non_string_value(self):
+        layer = make_layer(
+            condition="model=1",
+            run_context_provider=lambda: {"model": 1},
+        )
+
+        assert layer.is_active() is False
+
+
+class TestValueExcludeConditions:
+    """`key!=v1|v2` — active iff the key's value is NOT in the set (spctr-132)."""
+
+    def test_active_when_value_not_in_set(self):
+        layer = make_layer(
+            condition="model!=glm|glm-5.3|glm-or",
+            run_context_provider=lambda: {"model": "default"},
+        )
+
+        assert layer.is_active() is True
+
+    def test_inactive_when_value_in_set(self):
+        layer = make_layer(
+            condition="model!=glm|glm-5.3|glm-or",
+            run_context_provider=lambda: {"model": "glm-5.3"},
+        )
+
+        assert layer.is_active() is False
+
+    @pytest.mark.asyncio
+    async def test_excluded_layer_fires_no_resolvers(self):
+        layer = make_layer(
+            condition="model!=glm-5.3",
+            run_context_provider=lambda: {"model": "glm-5.3"},
+        )
+
+        engine = PipelineEngine(layers=[layer], token_counter=CharacterTokenCounter())
+        result = await run_engine(engine, [])
+
+        assert result.request.system is None
+        assert layer.resolvers[0].execution_count == 0
+
+    def test_inactive_when_key_missing(self):
+        layer = make_layer(
+            condition="model!=glm-5.3",
+            run_context_provider=lambda: {"area": "x"},
+        )
+
+        assert layer.is_active() is False
+
+    @pytest.mark.asyncio
+    async def test_condition_is_read_again_on_later_turn(self):
+        context = {"model": "glm-5.3"}
+        layer = make_layer(
+            condition="model!=glm-5.3",
+            run_context_provider=lambda: context,
+        )
+        engine = PipelineEngine(layers=[layer], token_counter=CharacterTokenCounter())
+
+        first_result = await run_engine(engine, [])
+        context["model"] = "default"
+        second_result = await run_engine(engine, [])
+
+        assert first_result.request.system is None
+        assert second_result.request.system is not None
+        assert layer.resolvers[0].execution_count == 1
+
+
 class TestLayerConfigCondition:
     def test_condition_defaults_to_none(self):
         config = LayerConfig(name="location", target="system", resolvers=[])

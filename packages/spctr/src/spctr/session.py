@@ -220,6 +220,10 @@ class Session:
                 "source": ctx.source or "",
                 "interface": ctx.interface,
                 "agent_name": self.config.agent.name,
+                # spctr-132: the active model profile name (e.g. "default",
+                # "glm-5.3") so layers can condition instruction injection on
+                # the running model via `condition: "model=..."` syntax.
+                "model": self.config.active_model,
             }
             if ctx.area is not None:
                 out["area"] = ctx.area

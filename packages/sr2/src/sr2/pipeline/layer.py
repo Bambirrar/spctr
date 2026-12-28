@@ -48,6 +48,24 @@ if TYPE_CHECKING:
 # Component dispatch strategy (sr2-75: DRY + strategy pattern)
 # ---------------------------------------------------------------------------
 
+def _parse_condition(condition: str) -> tuple[str, str, frozenset[str]]:
+    """Parse a layer condition into ``(key, op, values)``.
+
+    ``key`` keeps presence semantics; ``key=v1|v2`` matches membership and
+    ``key!=v1|v2`` matches non-membership. Only the first ``=`` or ``!=``
+    separates the key from the value list; a condition with no separator is
+    a plain key. An empty key falls back to plain-key semantics (the whole
+    string is the key, matching the historical behavior for odd keys).
+    """
+    for op in ("!=", "="):
+        key, sep, rest = condition.partition(op)
+        if sep:
+            if not key:
+                return condition, "", frozenset()
+            return key, op, frozenset(v for v in rest.split("|") if v)
+    return condition, "", frozenset()
+
+
 @dataclass(frozen=True)
 class _ComponentStrategy:
     """Strategy for a single component kind (resolver / transformer / tool_provider).
@@ -575,9 +593,18 @@ class Layer:
     def is_active(self) -> bool:
         """Return whether this layer participates in the current run context.
 
-        A conditioned layer requires a non-empty string for its condition key.
-        The provider is called for each evaluation so later turns can use a
-        different run context.
+        A conditioned layer's ``condition`` is one of:
+
+        - ``key`` — active iff the run context supplies a non-empty string
+          for ``key`` (original presence semantics).
+        - ``key=v1|v2`` — active iff ``key`` is present and its string value
+          is one of the listed values.
+        - ``key!=v1|v2`` — active iff ``key`` is present and its string
+          value is NOT one of the listed values.
+
+        In every form a missing key, a None provider, or a non-string value
+        makes the layer inactive. The provider is called for each evaluation
+        so later turns can use a different run context.
         """
         if self.condition is None:
             return True
@@ -586,8 +613,17 @@ class Layer:
         context = self._run_context_provider()
         if context is None:
             return False
-        value = context.get(self.condition)
-        return isinstance(value, str) and value != ""
+        key, op, values = _parse_condition(self.condition)
+        if key not in context:
+            return False
+        value = context[key]
+        if not isinstance(value, str):
+            return False
+        if op == "=":
+            return value in values
+        if op == "!=":
+            return value not in values
+        return value != ""
 
     # -- eligibility filter ---------------------------------------------------
 
