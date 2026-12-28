@@ -142,6 +142,12 @@ from spctr.reminders import (
 from spctr.reminders import tool as reminders_tool
 from spctr.schedules import Schedule, ScheduleEngine
 from spctr.interfaces.interface_tools import register_guidance_section
+from spctr.interfaces.interface_tools import (
+    InterfaceTool,
+    register_interface_tool,
+    register_interface_tools,
+    unregister_interface_tools,
+)
 from spctr.tools.schedule_tool import (
     ScheduleOrigin,
     ScheduleTurnScope,
@@ -164,21 +170,47 @@ _HANDLED_IDS_BOUND = 1000
 
 # Self-identity guidance section (spctr-38, FR 5): static text owned by
 # this interface, registered into the interface_tools registry. The
-# self_identity resolver renders ONLY this section on zulip turns.
-# Deliberately names no file-transport tool: none is registered on zulip
-# yet (the upload tool arrives in a later slice, FR 6), and guidance must
-# never tell the agent about tools it is not offered.
+# self_identity resolver renders ONLY this section on zulip turns. The
+# ``zulip_upload_file`` tool (FR 6) registers beside it and this text
+# names it as the delivery route: the tool returns the hosted URL and the
+# agent includes it in its own reply — the tool never posts.
 _ZULIP_GUIDANCE = """\
 ## Zulip interface
 
 - **Reply where the request came from.** Your reply goes to the
   stream/topic the request came from — do not reply in other streams or
   topics.
-- **State file paths as paths.** There is no file-attachment transport on
-  Zulip: when you produce or reference a file, state its path in the
-  message so the recipient can fetch it."""
+- **File delivery: `zulip_upload_file(path)`.** Uploading a file returns
+  its hosted URL — include that URL in your own reply to share it; the
+  tool never posts for you."""
 
 register_guidance_section("zulip", _ZULIP_GUIDANCE)
+
+# The Zulip media tool (spctr-39, FR 6): the contract registers at import
+# time; the owning interface registers the callable itself into the normal
+# ToolRegistry at turn start — never otherwise — so the schema is
+# advertised only while a Zulip turn runs.
+register_interface_tool(
+    InterfaceTool(
+        interface="zulip",
+        name="zulip_upload_file",
+        description=(
+            "Upload a local file to Zulip and return its hosted URL — "
+            "include that URL in your reply to share the file."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute path of the file to upload.",
+                },
+            },
+            "required": ["path"],
+        },
+        bind=lambda interface: interface.zulip_upload_file,
+    )
+)
 
 
 def _expand_schedule_topic(topic: str) -> str:
@@ -892,6 +924,29 @@ class ZulipInterface:
     # The seam's platform marker (spc-159): set on the underlying
     # function, so every bound ``interface._resolve_channel`` carries it.
     _resolve_channel.spctr_platform = "zulip"
+
+    async def zulip_upload_file(self, path: str) -> str:
+        """Upload a file via the user-upload endpoint; return its URL.
+
+        Delivery stays in the agent's own message flow (spec FR 6): the
+        tool never posts — the agent includes the returned hosted URL in
+        its reply. A missing file or a failed upload returns an error
+        string the agent sees (never a raised exception); the failure text
+        is fixed — the client's errors name only its method and path, and
+        no server response field is echoed.
+        """
+        if self._client is None:
+            return "Error: the Zulip connection is not available."
+        file_path = Path(path).expanduser()
+        if not file_path.is_file():
+            return f"Error: no file at {path}."
+        try:
+            return await self._client.upload_file(file_path)
+        except ZulipError as exc:
+            logger.error(
+                "zulip_upload_file failed for %s: %s", file_path.name, exc
+            )
+            return "Error: the Zulip upload failed; try again later."
 
     def _channel_display_name(self, channel_id: int) -> str:
         """Human name for an ID (origin plumbing, FR12); ID if unknown."""
@@ -1796,6 +1851,13 @@ class ZulipInterface:
             )
         turn_cancelled = False
         placeholder_id: Any = None
+        # spctr-39 (FR 6): this turn's upload tool is advertised through the
+        # normal tool registry only while a zulip turn runs. Refcounted:
+        # overlapping topic turns share one registration, and the tool
+        # leaves the registry when the last of them ends.
+        tools_token = register_interface_tools(
+            getattr(self._agent, "registry", None), "zulip", self
+        )
         try:
             # Live reload happens upstream once per batch; re-seat the
             # delivery loop here so an enable/settings change lands before
@@ -1868,6 +1930,7 @@ class ZulipInterface:
             turn_cancelled = True
             raise
         finally:
+            unregister_interface_tools(tools_token)
             self._crash_clear_turn(placeholder_id)
             if schedule_token is not None:
                 schedule_turn_scope.reset(schedule_token)

@@ -49,6 +49,12 @@ from spctr.reminders import (
 from spctr.reminders import tool as reminders_tool
 from spctr.schedules import Schedule, ScheduleEngine
 from spctr.tools.schedule_tool import ScheduleOrigin, ScheduleTurnScope, schedule_turn_scope
+from spctr.interfaces.interface_tools import (
+  InterfaceTool,
+  register_interface_tool,
+  register_interface_tools,
+  unregister_interface_tools,
+)
 from spctr.interfaces.discord.handler import (
   CommandContext,
   chunk_message,
@@ -94,11 +100,21 @@ _turn_run_context: ContextVar[RunContext | None] = ContextVar(
   "spctr_discord_turn_run_context", default=None
 )
 
+# The channel/thread the current request came from (spctr-39, FR 6): set
+# at the start of the turn's agent run, read by ``discord_send_file`` at
+# call time — so a tool-delivered file always lands in the request's own
+# conversation, never a channel the model named (spec FR 8: "always target
+# the origin channel by construction"). Per task like _turn_run_context
+# (PEP 550): concurrent channel turns never see each other's value.
+_turn_origin_channel: ContextVar[int | None] = ContextVar(
+  "spctr_discord_origin_channel", default=None
+)
+
 # Self-identity guidance section (spctr-38, FR 5): static text owned by
 # this interface, registered into the interface_tools registry. The
 # self_identity resolver renders ONLY this section on discord turns. The
-# ``discord_send_file`` tool (FR 6, next slice) registers beside it and
-# extends this text with the explicit delivery option.
+# ``discord_send_file`` tool (FR 6) registers beside it and this text
+# names it as the explicit delivery option.
 _DISCORD_GUIDANCE = """\
 ## Discord interface
 
@@ -107,11 +123,46 @@ _DISCORD_GUIDANCE = """\
   auto-attached as a real file by the interface — put the path exactly
   where the file should appear, unwrapped and unprose'd. A path anywhere
   else (tool output, an earlier message, wrapped in prose) does nothing.
+- **Explicit file delivery: `discord_send_file(path, comment?)`.** To
+  attach a file before your final reply, call this tool with the file's
+  absolute path and an optional accompanying comment; it is delivered to
+  the channel/thread the request came from.
 - **Reply where the request came from.** Your reply goes to the
   channel/thread the request came from — do not send replies to other
   channels or topics."""
 
 register_guidance_section("discord", _DISCORD_GUIDANCE)
+
+# The Discord media tool (spctr-39, FR 6): the contract (name, schema and
+# the bind from this interface instance to the callable) registers at
+# import time; the owning interface registers the callable itself into the
+# normal ToolRegistry at turn start — never otherwise — so the schema is
+# advertised only while a Discord turn runs.
+register_interface_tool(
+  InterfaceTool(
+    interface="discord",
+    name="discord_send_file",
+    description=(
+      "Send a local file as an attachment to the channel/thread the "
+      "current request came from, with an optional accompanying comment."
+    ),
+    input_schema={
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path of the file to attach.",
+        },
+        "comment": {
+          "type": "string",
+          "description": "Optional message sent alongside the file.",
+        },
+      },
+      "required": ["path"],
+    },
+    bind=lambda interface: interface.discord_send_file,
+  )
+)
 
 
 class DiscordInterface:
@@ -1417,11 +1468,25 @@ class DiscordInterface:
       # Show typing indicator while calling the agent (per-message, visible to Discord users).
       # The typing context manager auto-clears when the first message edit/send happens.
       async with self._adapter.channel_typing(channel_id):
-        # Drive this channel's Session and render stream events to
-        # Discord (spctr-47: SR2 loads the channel's history itself).
-        response_parts, stream_error = await self._drive_agent_stream(
-          session.session, content, channel_id, thinking_id, images
+        # spctr-39 (FR 6): carry this request's origin channel per task and
+        # advertise this turn's interface tool through the normal tool
+        # registry — only while a turn under this interface runs, so the
+        # schema consumes context budget on Discord turns and on no others.
+        # Refcounted: overlapping channel turns share one registration, and
+        # the tool leaves the registry when the last of them ends.
+        origin_token = _turn_origin_channel.set(channel_id)
+        tools_token = register_interface_tools(
+          getattr(self._agent, "registry", None), "discord", self
         )
+        try:
+          # Drive this channel's Session and render stream events to
+          # Discord (spctr-47: SR2 loads the channel's history itself).
+          response_parts, stream_error = await self._drive_agent_stream(
+            session.session, content, channel_id, thinking_id, images
+          )
+        finally:
+          unregister_interface_tools(tools_token)
+          _turn_origin_channel.reset(origin_token)
 
     if stream_error is not None:
       session.pending_message_id = None
@@ -1692,6 +1757,44 @@ class DiscordInterface:
     except Exception:
       logger.exception("Failed to upload image: %s", image_path)
       return False
+
+  async def discord_send_file(
+    self, path: str, comment: str | None = None
+  ) -> str:
+    """Send a file attachment to the origin conversation (spctr-39, FR 6).
+
+    The origin channel is read from ``_turn_origin_channel`` — the turn
+    sets it before the agent loop runs — never from a tool argument, so a
+    tool-delivered file targets the channel/thread the request came from
+    by construction (spec FR 8). The comment, when given, rides the send
+    as the accompanying message. Returns a confirmation naming the
+    delivered filename and target channel, or an error string the agent
+    sees (never a raised exception — the tool loop renders the string).
+    """
+    if self._adapter is None:
+      return "Error: the Discord connection is not available."
+    channel_id = _turn_origin_channel.get()
+    if channel_id is None:
+      return "Error: no origin channel is known for this turn."
+    file_path = Path(path).expanduser()
+    if not file_path.is_file():
+      return f"Error: no file at {path}."
+    message = await self._adapter.send_image(
+      channel_id, file_path, comment or ""
+    )
+    if message is None:
+      logger.warning("discord_send_file failed for %s in channel %s",
+                     file_path, channel_id)
+      return (
+        f"Error: could not deliver {file_path.name} to channel "
+        f"{channel_id}."
+      )
+    logger.info("discord_send_file delivered %s to channel %s",
+                file_path, channel_id)
+    return (
+      f"Delivered {file_path.name} as a file attachment to channel "
+      f"{channel_id}."
+    )
 
   def _cancel_pending_stream_edit(self) -> None:
     """Cancel any pending streaming edit future to prevent it from

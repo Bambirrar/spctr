@@ -1,7 +1,7 @@
-"""Per-interface guidance sections and registration hooks.
+"""Per-interface guidance sections, media-tool contracts and registration hooks.
 
-Leaf module: imports nothing from ``spctr`` so interface modules can
-register into it at import time without cycles.
+Leaf module: imports only the ``session_identity`` leaf from ``spctr`` (also
+cycle-free), so interface modules can register into it at import time.
 
 Each interface owns the operating conventions its agents need (spctr-38,
 spec agent-self-knowledge FR 5): the section is static text in the
@@ -10,11 +10,23 @@ interface's own module, registered here under the interface's name. The
 the current interface — other interfaces' sections are never rendered,
 so guidance and the active interface can never disagree.
 
-This slice registers guidance sections only. Interface tool registration
-(``discord_send_file``, ``zulip_upload_file`` — spec FR 6) arrives in the
-next slice and will live beside these hooks.
+Each interface with a media capability also owns a tool contract (spctr-39,
+FR 6): name, schema and a bind from the owning interface instance to the
+tool callable. The owning interface registers the contract's callable into
+the normal ToolRegistry at turn start and removes it when its turn ends
+(schemas consume context budget — an agent on repl must never see a
+``discord_send_file`` schema), so availability rides the same interface
+identity the resolver's guidance reads.
 """
 from __future__ import annotations
+
+import functools
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import Any, Callable
+from weakref import WeakKeyDictionary
+
+from spctr.session_identity import current_interface
 
 # Interface name -> guidance section text. Interfaces register at import
 # time via register_guidance_section; unregistered names (repl, tui,
@@ -44,4 +56,166 @@ def get_guidance_section(interface: str | None) -> str | None:
     return _GUIDANCE_SECTIONS.get(interface)
 
 
-__all__ = ["get_guidance_section", "register_guidance_section"]
+__all__ = [
+    "InterfaceTool",
+    "TurnToolToken",
+    "current_interface_tool",
+    "get_guidance_section",
+    "get_interface_tool",
+    "register_guidance_section",
+    "register_interface_tool",
+    "register_interface_tools",
+    "unregister_interface_tools",
+]
+
+
+# ---------------------------------------------------------------------------
+# Interface media tools (spctr-39, spec agent-self-knowledge FR 6)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InterfaceTool:
+    """One interface-owned tool contract (spec FR 6).
+
+    The interface module owns the send path; this contract carries the
+    name, description and input schema the normal ToolRegistry advertises,
+    plus a ``bind`` that maps the owning interface instance to the tool
+    callable. ``bind`` must return an async callable taking the schema's
+    arguments as keyword parameters.
+
+    ``interface`` is the same interface name the resolver's guidance is
+    keyed under — one identity, so guidance and availability can never
+    disagree.
+    """
+
+    interface: str
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    bind: Callable[[Any], Callable[..., Any]]
+
+    def bound(self, owner: Any) -> Callable[..., Any]:
+        """The tool callable for *owner*, gated on the current interface.
+
+        The gate reads the same ``current_interface`` ContextVar the
+        resolver's guidance gating reads: a callable reached outside its
+        own interface's turn (a stale registration, a test double) refuses
+        instead of acting — availability and instructions cannot disagree.
+        """
+        inner = self.bind(owner)
+
+        @functools.wraps(inner)
+        async def _on_interface_turn(**kwargs: Any) -> Any:
+            if current_interface.get() != self.interface:
+                return (
+                    f"Error: {self.name} is only available on "
+                    f"{self.interface} turns."
+                )
+            return await inner(**kwargs)
+
+        return _on_interface_turn
+
+
+# Interface name -> its tool contract. Interfaces register at import time
+# via register_interface_tool; interfaces without a media capability
+# register nothing.
+_INTERFACE_TOOLS: dict[str, InterfaceTool] = {}
+
+
+def register_interface_tool(tool: InterfaceTool) -> None:
+    """Register an interface's tool contract (one per interface).
+
+    Overwrites any earlier registration for the same interface (a module
+    importing twice must not stack contracts).
+    """
+    _INTERFACE_TOOLS[tool.interface] = tool
+
+
+def get_interface_tool(interface: str | None) -> InterfaceTool | None:
+    """The contract registered for *interface*, or None.
+
+    None for repl/tui/single_shot, unknown interfaces and no interface —
+    callers treat that as "this interface has no media tool", no error.
+    """
+    if interface is None:
+        return None
+    return _INTERFACE_TOOLS.get(interface)
+
+
+def current_interface_tool() -> InterfaceTool | None:
+    """The active turn's interface tool, read from ``current_interface``.
+
+    Same gate as the resolver's guidance: consumers (the media tools'
+    delivery instructions, spec FR 7) name a tool only when this returns
+    a contract — no phantom tools.
+    """
+    return get_interface_tool(current_interface.get())
+
+
+# Per-registry live-turn refcounts, keyed weakly so a discarded registry
+# (test run, reload) never pins the map.
+_TURN_TOOL_COUNTS: "WeakKeyDictionary[Any, dict[str, int]]" = WeakKeyDictionary()
+
+
+@dataclass(frozen=True)
+class TurnToolToken:
+    """What one turn's registration added; handed to the matching unregister."""
+
+    registry: Any
+    name: str
+
+
+def register_interface_tools(
+    registry: Any, interface: str, owner: Any
+) -> TurnToolToken | None:
+    """Register *interface*'s tool into *registry* for one turn (spec FR 6).
+
+    Called by the owning interface when its turn starts; the schema is then
+    advertised through the normal tool registry (SpctrToolProvider reads it
+    at turn_start). Refcounted per registry: overlapping turns of the same
+    interface share one registration, and the tool leaves the registry only
+    when the LAST turn using it ends — a turn that outlives another never
+    loses its tool mid-flight.
+
+    Returns the token to hand to :func:`unregister_interface_tools`, or
+    None when there is nothing to register (no registry, an interface with
+    no media capability, or a non-registry test double).
+    """
+    if registry is None:
+        return None
+    tool = get_interface_tool(interface)
+    if tool is None:
+        return None
+    try:
+        counts = _TURN_TOOL_COUNTS.setdefault(registry, {})
+    except TypeError:
+        # Not a real registry (a test double) — nothing to advertise through.
+        return None
+    if counts.get(tool.name, 0) == 0:
+        registry.register(
+            tool.name, tool.description, tool.input_schema, tool.bound(owner)
+        )
+    counts[tool.name] = counts.get(tool.name, 0) + 1
+    return TurnToolToken(registry=registry, name=tool.name)
+
+
+def unregister_interface_tools(token: TurnToolToken | None) -> None:
+    """Undo one :func:`register_interface_tools` turn registration.
+
+    Drops the registry entry only when the last live turn's count reaches
+    zero. A None token (nothing was registered) is a no-op, mirroring the
+    turn-scope token idiom.
+    """
+    if token is None:
+        return
+    counts = _TURN_TOOL_COUNTS.get(token.registry)
+    if counts is None:
+        return
+    remaining = counts.get(token.name, 0) - 1
+    if remaining > 0:
+        counts[token.name] = remaining
+        return
+    with suppress(KeyError):
+        del counts[token.name]
+    token.registry.unregister(token.name)

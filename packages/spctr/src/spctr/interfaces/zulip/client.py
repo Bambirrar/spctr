@@ -20,6 +20,7 @@ import configparser
 import json
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -441,6 +442,27 @@ class ZulipClient:
         return await self.send_message(
             type="private", to=json.dumps([to]), topic="", content=content
         )
+
+    async def upload_file(self, path: Path) -> str:
+        """Upload one file (POST /api/v1/user_uploads); return its URL.
+
+        The user-upload contract (https://zulip.com/api/upload-file) takes
+        the file as a multipart ``filename`` field and answers with a
+        relative ``uri``; the hosted URL is the configured origin plus that
+        uri. Fails like every other call — :class:`ZulipAuthError`,
+        :class:`ZulipTransportError` — and no response field is ever
+        echoed into a failure: the ``uri`` is the only field consumed, and
+        it is validated before use.
+        """
+        form = aiohttp.FormData()
+        form.add_field("filename", path.read_bytes(), filename=path.name)
+        payload = await self._request("POST", "/user_uploads", data=form)
+        uri = payload.get("uri")
+        if not isinstance(uri, str) or not uri.startswith("/"):
+            raise ZulipTransportError(
+                "Zulip upload failed: no file URI in the response"
+            )
+        return f"{self._origin}{uri}"
 
     # -- request core ----------------------------------------------------------
 
