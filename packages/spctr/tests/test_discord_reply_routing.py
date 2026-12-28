@@ -382,7 +382,10 @@ class TestStreamingReplyAnswersOwnTopic:
         # THE defect clause: B's request compiled under B's own area —
         # at base it carries alpha-area, the wrong-topic reply.
         assert _request_area(llm, "bravo-1") == AREA_B
-        assert (CHANNEL_B, f"re:bravo-1 [{AREA_B}]") in adapter.interactions
+        # The streamed reply lands in B's own channel: the interaction
+        # ack, then the thinking placeholder edited into the final text.
+        assert (CHANNEL_B, "💭 bravo-1") in adapter.interactions
+        assert adapter.shown(CHANNEL_B) == [f"re:bravo-1 [{AREA_B}]"]
         # A's turn keeps its own topic across the whole window.
         assert _request_area(llm, "alpha-1") == AREA_A
         assert adapter.shown(CHANNEL_A) == [f"re:alpha-1 [{AREA_A}]"]
