@@ -6,9 +6,11 @@ the full CI passed on it, and the published spctr must require the sr2 built bes
 
 from __future__ import annotations
 
+import importlib.metadata
 import subprocess
 from pathlib import Path
 
+import spctr
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -49,3 +51,9 @@ def test_a_release_build_refuses_a_value_that_is_not_a_version(tmp_path: Path) -
     assert run.returncode == 1
     assert "not a release version" in run.stderr
     assert not (tmp_path / "dist").exists()
+
+
+def test_spctr_reports_the_installed_version():
+    # The tag sets the version at build time, so a number written in the code would be wrong after one release.
+    assert spctr.__version__ == importlib.metadata.version("spctr")
+    assert '__version__ = "' not in Path(spctr.__file__).read_text()

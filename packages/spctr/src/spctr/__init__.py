@@ -4,4 +4,7 @@ spctr owns agent identity, conversation history, the tool registry, interfaces, 
 All LLM calls flow through sr2-relay — spctr never imports sr2 core directly.
 """
 
-__version__ = "0.1.0"
+from importlib.metadata import version
+
+# The release tag sets the version, so read what is installed instead of repeating a number here.
+__version__ = version("spctr")

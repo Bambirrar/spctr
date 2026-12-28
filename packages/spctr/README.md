@@ -13,17 +13,27 @@ A full agent runtime powered by [SR2](https://github.com/terminus-labs-ai/sr2) â
 
 Requires Python 3.12+ and [uv](https://github.com/astral-sh/uv).
 
+Run the newest release, refreshed on every start:
+
+```bash
+uvx --refresh-package spctr --refresh-package sr2 --from spctr spctr --help
+```
+
+Or install it, and update later with `uv tool upgrade spctr`:
+
+```bash
+uv tool install spctr
+```
+
+To work on the code, clone the repository. It holds both spctr and [SR2](https://pypi.org/project/sr2/), the context runtime it runs on:
+
 ```bash
 git clone https://github.com/terminus-labs-ai/spctr
 cd spctr
 uv sync
 ```
 
-spctr depends on [SR2](https://github.com/terminus-labs-ai/sr2). Clone it alongside and `uv` will pick it up via the path dependency in `pyproject.toml`.
-
-```bash
-git clone https://github.com/terminus-labs-ai/sr2 ../sr2
-```
+Every push to `main` that changes package code publishes a new patch release of both packages once the tests pass.
 
 ## Configure
 

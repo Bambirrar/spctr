@@ -4,8 +4,6 @@ SR2 manages the full lifecycle of what goes into an LLM's context window:
 layer assembly, compaction, summarization, memory, token budgeting, KV-cache
 alignment, and graceful degradation.
 
-**Version:** 2.0.0-alpha (`revamp` branch — clean-slate rebuild)
-
 ---
 
 ## What SR2 is

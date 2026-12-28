@@ -1,7 +1,7 @@
 [project]
 name = "sr2"
 version = "0.1.0"
-description = "Add your description here"
+description = "A context runtime for AI agents: layers, compaction, memory and token budgets"
 readme = "README.md"
 authors = [{ name = "Diego Camizotti", email = "diego@terminuslabs.co" }]
 license = "Apache-2.0"
