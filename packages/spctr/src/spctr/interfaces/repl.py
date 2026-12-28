@@ -1150,7 +1150,34 @@ class REPLInterface:
         # the handoff-event path below calls live.refresh() synchronously on
         # the event thread, which is exactly the promptness spctr-44 wanted,
         # with no background thread racing the erase.
+        # spctr-128: a terminal resize mid-turn leaves the live frame erased
+        # against stale geometry — Rich's erase walk clears exactly the rows
+        # of the last render from wherever the cursor now sits, and the next
+        # redraw waits for the next delta or the 4 fps refresh thread, so the
+        # old frame's leftovers (duplicated status bar, stray fragments) sit
+        # on screen.  prompt_toolkit owns SIGWINCH only while its prompt is
+        # active — never mid-turn — so the handler is installed here for the
+        # Live's lifetime: re-crop the frame to the fresh size and erase +
+        # redraw synchronously.  Re-cropping is the point: the row cap is
+        # baked into the queued Text at update time, and re-rendering that
+        # stale Text at a smaller terminal wraps it taller than the new cap,
+        # which is exactly the erase-totality breach the cap exists to
+        # prevent.  POSIX-only like the SIGINT install in _run_turn; where
+        # the loop refuses the handler, the 4 fps refresh thread stays the
+        # only redraw path and behaviour is unchanged.
+        def _on_winch() -> None:
+            live.update(_frame())
+            live.refresh()
+
         with Live(_frame(), console=self.console, transient=True) as live:
+            loop = asyncio.get_running_loop()
+            previous_winch = signal.getsignal(signal.SIGWINCH)
+            winch_installed = False
+            try:
+                loop.add_signal_handler(signal.SIGWINCH, _on_winch)
+                winch_installed = True
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
             try:
                 async for ev in agent.stream_message(text):
                     if isinstance(ev, AgentHandoffStart):
@@ -1231,6 +1258,13 @@ class REPLInterface:
             except Exception as exc:
                 stream_exc = exc
                 self.console.print(f"[red]Stream error: {exc}[/red]")
+            finally:
+                # Remove before the final commit so a resize landing between
+                # the last frame erase and the footer print cannot redraw a
+                # frame that is about to be erased anyway.
+                if winch_installed:
+                    loop.remove_signal_handler(signal.SIGWINCH)
+                    signal.signal(signal.SIGWINCH, previous_winch)
 
             # Whatever the last round produced — including a partial round cut
             # short by the error above — is committed here, inside the Live so
