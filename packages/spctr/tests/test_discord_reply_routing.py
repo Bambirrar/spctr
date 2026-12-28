@@ -481,3 +481,27 @@ class TestPerRequestRunContext:
         ctx = iface._run_context_for_channel(None, CHANNEL_B)
         assert ctx is not None
         assert ctx.area == AREA_B
+
+    async def test_unmapped_id_only_channel_is_explicit_no_area(self) -> None:
+        """An id-only channel absent from the mapping gets "" — its own
+        no-area, never a previously-stamped channel's topic."""
+        llm = AreaEchoLLM()
+        iface, _ = await _started(llm)
+        iface._agent.set_run_context(
+            RunContext(
+                interface="discord", mode=RunMode.INTERACTIVE, source=None, area=AREA_A
+            )
+        )
+
+        ctx = iface._run_context_for_channel(None, 424242)
+        assert ctx is not None
+        assert ctx.area == ""
+
+    async def test_no_channel_at_all_is_explicit_no_area(self) -> None:
+        """Neither object nor id (the derivation's empty boundary): ""."""
+        llm = AreaEchoLLM()
+        iface, _ = await _started(llm)
+
+        ctx = iface._run_context_for_channel(None, None)
+        assert ctx is not None
+        assert ctx.area == ""
