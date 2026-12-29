@@ -89,3 +89,23 @@ class TestSkillGate:
         )
         resolved = await gate.resolve(turn_events())
         assert resolved.content == []
+
+    async def test_confidence_exactly_at_threshold_gets_full_content(self):
+        """Boundary: AC1 says ≥ threshold — a 0.9 confidence at 0.9 is injected."""
+        gate = _gate(
+            FakeSelectorLLM(
+                selection_payload({"name": "alpha", "kind": "skill", "confidence": 0.9})
+            )
+        )
+        resolved = await gate.resolve(turn_events())
+        assert ALPHA_CONTENT in _texts(resolved)
+
+    async def test_empty_prompt_still_selects(self):
+        """Boundary: an empty prompt is still a turn — one call, no injection."""
+        llm = FakeSelectorLLM(
+            selection_payload({"name": "alpha", "kind": "skill", "confidence": 0.5})
+        )
+        gate = _gate(llm)
+        resolved = await gate.resolve(turn_events(""))
+        assert llm.calls == 1
+        assert resolved.content[0].text == "- alpha: Does alpha things"

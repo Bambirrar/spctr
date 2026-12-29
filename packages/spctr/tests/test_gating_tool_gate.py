@@ -67,6 +67,14 @@ class TestToolGate:
         defs = await gate.provide(turn_events())
         assert [d.name for d in defs] == ["t1", "t2", "load_skill"]
 
+    async def test_confidence_exactly_at_threshold_is_enabled(self):
+        """Boundary: AC2 says ≥ threshold — a 0.9 confidence at 0.9 is enabled."""
+        gate = _gate(
+            FakeSelectorLLM(selection_payload({"name": "t1", "kind": "tool", "confidence": 0.9}))
+        )
+        defs = await gate.provide(turn_events())
+        assert [d.name for d in defs] == ["t1"]
+
     async def test_no_prompt_yet_provides_nothing(self):
         """The turn_start drain fires before the prompt exists."""
         gate = _gate(FakeSelectorLLM(selection_payload(T1)))
