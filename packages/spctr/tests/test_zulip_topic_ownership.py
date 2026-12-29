@@ -1160,3 +1160,340 @@ def test_ac3_stale_name_own_id_resolves_to_self():
     assert results["bot"] is True
     assert results["other"] is False
     assert results["other_bot"] is False
+
+
+# ---------------------------------------------------------------------------
+# spctr-27 (AC1, AC4) — ``!model`` sits behind the SAME owner gate as
+# ``!stop``, on both routes (FR 1, FR 2, FR 7).
+#
+# A model switch is process-wide, so a non-owner that handles one retargets
+# the OWNER'S model too. The drop must therefore land before any reply,
+# before any ``apply_config`` and before any override write — the rule
+# ``!stop`` already follows, on the message-handling route and on the
+# poller's dispatch route alike.
+#
+# These rows reuse the harness above: the REAL ``ZulipInterface`` driven
+# through the route the row names, with the network client the only fake.
+# The fake agent gains the surface ``!model`` consumes (``models``,
+# ``active_model``, a recording ``apply_config``) so a drop reads as zero
+# applied configs; the fake client gains the container's writable override
+# (``$SR2_ACTIVE_MODEL_FILE``) as a real file it writes from a writer
+# callback, so "no override write" is an observation about a pointer that
+# was there and could have changed.
+#
+# The listing-marker rows (AC2, AC3) and the config/docs rows (AC5) live in
+# ``test_zulip_commands.py``, where the ``!model`` reply harness is.
+# ---------------------------------------------------------------------------
+
+# The profiles the fake agent config declares, in declaration order.
+MODEL_PROFILES = ["default", "coding", "instruct"]
+
+# spctr-2's switch text, pinned literally so a reworded default cannot pass
+# by being rendered from its own new value.
+PRE_BEAD_SWITCHED_TEXT = "Switched to model '{name}'."
+
+
+class _ModelConfig(SimpleNamespace):
+    """The fake agent config, copyable the way ``SpctrConfig`` is — the
+    surface ``!model <name>`` switches through (``model_copy``, then
+    ``apply_config``)."""
+
+    def model_copy(self, update: dict[str, Any]) -> "_ModelConfig":
+        return _ModelConfig(**{**self.__dict__, **update})
+
+
+class _ModelAgent(_FakeAgent):
+    """``_FakeAgent`` + the ``!model`` surface: ``models``, ``active_model``
+    and a recording ``apply_config`` (a drop is then assertable as zero
+    applied configs, a switch as exactly one)."""
+
+    def __init__(self, name: str, active_model: str = "default") -> None:
+        self.name = name
+        self.config = _ModelConfig(
+            agent=SimpleNamespace(name=name),
+            models={p: SimpleNamespace(name=p) for p in MODEL_PROFILES},
+            active_model=active_model,
+        )
+        self.applied: list[str] = []
+        self.sessions: dict[str, _FakeSession] = {}
+        self.creations = 0
+
+    def apply_config(self, config: Any) -> None:
+        self.applied.append(str(getattr(config, "active_model", "")))
+        self.config = config
+
+
+class _ModelClient(_FakeClient):
+    """``_FakeClient`` + the active-model override file.
+
+    ``pointer`` stands for the file ``$SR2_ACTIVE_MODEL_FILE`` names — the
+    agent container's one writable override. With ``writer`` (a callable
+    returning the profile the agent config holds) the client performs that
+    write on every outbound send, so only sends that actually happened write,
+    and ``pointer_writes`` shows what the override holds. Without a writer
+    the client writes nothing at all, which is how a non-owner row reads "no
+    override write" as a fact about a pointer that stayed absent.
+    """
+
+    def __init__(self, topics: dict, pointer=None, *, writer=None) -> None:
+        super().__init__(topics)
+        self.pointer = pointer
+        self.pointer_writes: list[str] = []
+        self._pointer_writer = writer
+
+    async def send_message(self, **kwargs: Any) -> int:
+        if self.pointer is not None and self._pointer_writer is not None:
+            self.pointer.write_text(str(self._pointer_writer()))
+            self.pointer_writes.append(self.pointer.read_text())
+        return await super().send_message(**kwargs)
+
+
+def _tmpdir(name: str = "harness"):
+    from pathlib import Path
+    import tempfile
+
+    return Path(tempfile.mkdtemp(prefix=f"spctr27-{name}-"))
+
+
+def _model_iface(name: str, user_id: int, client: Any, *,
+                 routing: bool = True, active_model: str = "default"):
+    """One real stream ``ZulipInterface`` with a models-bearing agent.
+
+    Ownership is never pre-stamped: the AC1 rows settle the topic's owner
+    with an ordinary message and read it back, because the seed rule reads
+    the triggering message's own mentions and must not be handed the
+    ``!model`` under test as its own evidence. (The AC4 rows use an empty
+    topic map: with the flag off, or in direct mode, nothing consults or
+    seeds ownership anyway.)
+    """
+    iface, _ = _iface(name, user_id, client, routing=routing)
+    agent = _ModelAgent(name, active_model)
+    iface._agent = agent
+    return iface, agent
+
+
+# ---------------------------------------------------------------------------
+# AC1-r1 — flag true, the topic recorded other, a bare ``!model`` on the
+# message-handling route: no reply, no ``apply_config``, no override write
+# ---------------------------------------------------------------------------
+
+
+async def test_model_bare_via_message_route_dropped_for_non_owner():
+    """AC1-r1, full outcome. Red at base: the base ``_handle_message``
+    answers the bare ``!model`` one step before its ownership block, so the
+    non-owner's listing goes out — the doubled reply Diego reported."""
+    opener = _msg("@**EDI** first")
+    topics = {_key(): [opener]}
+    pointer = _tmpdir("ac1r1") / "model"
+    edi, _ = _model_iface(EDI_NAME, EDI_ID, _ModelClient(topics))
+    mir, ma = _model_iface(
+        MIRANDA_NAME, MIRANDA_ID,
+        _ModelClient(topics, pointer, writer=lambda: ma.config.active_model),
+    )
+
+    # The shipped seed rule settles the topic on an ordinary message: EDI
+    # SELF, Miranda OTHER, one fetch each.
+    await edi._handle_message(opener, reload=False)
+    await mir._handle_message(opener, reload=False)
+    await _settle(edi, mir)
+    assert edi._topic_owners[_key()] is TopicOwner.SELF
+    assert mir._topic_owners[_key()] is TopicOwner.OTHER
+    assert mir._client.sends == []
+    edi_before = len(edi._client.sends)
+
+    await mir._handle_message(_msg("!model"), reload=False)
+    await _settle(mir)
+
+    assert ma.applied == [], "apply_config was never called"
+    assert ma.config.active_model == "default", "the non-owner's model stands"
+    assert mir._active_model_override is None, "no in-process override"
+    assert [s["content"] for s in mir._client.sends] == [], (
+        "a non-owner answers !model with the profile listing"
+    )
+    assert mir._client.pointer_writes == []
+    assert not pointer.exists(), "no override file was written"
+    assert ma.creations == 0 and ma.sessions == {} and ma.turns == []
+
+    # The owner answers the very same command: what the gate suppresses is
+    # the non-owner's copy, not the listing. Read as a PREFIX of the owner's
+    # send, the shipped sentence holds at base and after this bead (whose
+    # only listing change is FR 5's active marker, appended after the names
+    # and untouched here).
+    await edi._handle_message(_msg("!model"), reload=False)
+    await _settle(edi)
+    owner_sends = [s["content"] for s in edi._client.sends[edi_before:]]
+    assert len(owner_sends) == 1
+    # FR 5 inserts the marker immediately after the ACTIVE name, and this
+    # topic's owner is active from the profile in force (``default``), so the
+    # marker sits inside the fragment this pin used to read marker-free.
+    assert owner_sends[0].startswith("Available models: default ← active, coding")
+
+
+# ---------------------------------------------------------------------------
+# AC1-r2 — flag true, the topic recorded other, ``!model coding`` on the
+# poller's dispatch route: dropped before ``apply_config``, no reply
+# ---------------------------------------------------------------------------
+
+
+async def test_model_switch_via_dispatch_dropped_for_non_owner():
+    """AC1-r2, full outcome. Red at base: ``_dispatch`` fast-paths only
+    ``!stop``, so the non-owner applies the process-wide switch, answers it
+    and writes the override while the owner keeps her profile."""
+    opener = _msg("@**EDI** first")
+    topics = {_key(): [opener]}
+    pointer = _tmpdir("ac1r2") / "model"
+    edi, ea = _model_iface(EDI_NAME, EDI_ID, _ModelClient(topics))
+    mir, ma = _model_iface(
+        MIRANDA_NAME, MIRANDA_ID,
+        _ModelClient(topics, pointer, writer=lambda: ma.config.active_model),
+    )
+
+    # Batch 1: the opener settles ownership through the poller's own route.
+    edi._dispatch(opener, set(), edi._config)
+    mir._dispatch(opener, set(), mir._config)
+    await _settle(edi, mir)
+    assert mir._topic_owners[_key()] is TopicOwner.OTHER
+    edi_before = len(edi._client.sends)
+
+    # Batch 2: Diego's ``!model coding``; every bot's poller sees it.
+    mir._dispatch(_msg("!model coding"), set(), mir._config)
+    await _settle(mir)
+
+    assert ma.applied == [], "the non-owner applied a config"
+    assert ma.config.active_model == "default", "no switch on the non-owner"
+    assert mir._active_model_override is None, "no in-process override"
+    assert [s["content"] for s in mir._client.sends] == [], (
+        "a non-owner answers !model coding with a switch reply"
+    )
+    assert mir._client.pointer_writes == []
+    assert not pointer.exists(), "no override file was written"
+    assert ma.turns == [] and ma.creations == 0
+    # The dropped command moves no ownership either.
+    assert mir._topic_owners[_key()] is TopicOwner.OTHER
+
+    # And the owner's poller does switch and answer the same command.
+    edi._dispatch(_msg("!model coding"), set(), edi._config)
+    await _settle(edi)
+    assert ea.applied == ["coding"]
+    assert [s["content"] for s in edi._client.sends[edi_before:]] == [
+        PRE_BEAD_SWITCHED_TEXT.format(name="coding")
+    ]
+
+
+# ---------------------------------------------------------------------------
+# AC4-r1 (listing half) — flag off: the bare listing is the pre-bead text
+# apart from FR 5's active marker, and no ownership seed fetch is issued
+# ---------------------------------------------------------------------------
+
+
+async def test_ac4_r1_flag_off_bare_listing_pre_bead_text_plus_marker():
+    """AC4-r1 / FR 7: ``topic_owner_routing: false`` leaves the command's
+    behaviour byte-for-byte today's, apart from the active marker — the
+    bare listing of the default config is the shipped sentence with the
+    active entry marked and ``(active: <profile>)`` appended, and the flag
+    off issues no seed fetch and records no ownership. The switch reply
+    below (in the pre-bead text, marker-free) and the seed-free bare
+    listing together pin both halves of the row.
+    """
+    client = _ModelClient({})
+    iface, agent = _model_iface(
+        EDI_NAME, EDI_ID, client, routing=False, active_model="coding")
+
+    await iface._handle_message(_msg("!model"), reload=False)
+    await _settle(iface)
+
+    marker = getattr(iface._config, "model_active_marker", " ← active")
+    listed = ", ".join(
+        f"{name}{marker}" if name == "coding" else name
+        for name in MODEL_PROFILES
+    )
+    assert [s["content"] for s in client.sends] == [
+        f"Available models: {listed} (active: coding)"
+    ], "the flag-off listing is the pre-bead sentence plus FR 5's marker"
+    assert agent.applied == [], "a bare listing switches nothing"
+    assert agent.config.active_model == "coding"
+    # The ownership half of FR 7: nothing consulted, nothing fetched.
+    assert client.seed_calls == [], "flag off issues no seed fetch"
+    assert iface._topic_owners == {}, "flag off records nothing"
+
+
+# ---------------------------------------------------------------------------
+# AC4-r1 (switch half) — flag off: the command runs as it did pre-bead,
+# and no ownership seed fetch is issued and nothing recorded
+# ---------------------------------------------------------------------------
+
+
+async def test_model_flag_off_switches_with_no_ownership_work():
+    pointer = _tmpdir("ac4r1") / "model"
+    client = _ModelClient({}, pointer, writer=lambda: agent.config.active_model)
+    iface, agent = _model_iface(EDI_NAME, EDI_ID, client, routing=False)
+
+    await iface._handle_message(_msg("!model coding"), reload=False)
+    await _settle(iface)
+
+    # No ownership work of any kind.
+    assert client.seed_calls == [], "flag off issues no seed fetch"
+    assert iface._topic_owners == {}, "flag off records nothing"
+    # The switch itself is spctr-2's: applied process-wide, answered with the
+    # pre-bead text verbatim (no marker, no added prose), override recorded.
+    assert agent.applied == ["coding"]
+    assert agent.config.active_model == "coding"
+    assert client.pointer_writes == ["coding"]
+    assert pointer.read_text() == "coding"
+    assert [s["content"] for s in client.sends] == [
+        PRE_BEAD_SWITCHED_TEXT.format(name="coding")
+    ]
+
+
+# ---------------------------------------------------------------------------
+# AC4-r2 — direct mode ignores ownership whatever the flag says
+# ---------------------------------------------------------------------------
+
+
+async def test_direct_model_command_answers_and_never_asks_ownership(
+    monkeypatch,
+):
+    """Direct mode, flag ON: ``!model`` is admitted and answered through the
+    DM route, and the ownership state is never consulted — no owner map, no
+    gate, no seed resolver, no seed fetch (spc-1071's rule, which this bead
+    leaves untouched). Asserted so a direct-mode path that starts consulting
+    ownership fails here."""
+    import spctr.interfaces.zulip.direct as direct_mod
+
+    client = _ModelClient({})
+    client._events = [[{"id": 1, "type": "private",
+                       "sender_id": DIEGO_ID, "content": "!model"}]]
+
+    async def _events(queue_id: str, last_event_id: int) -> dict:
+        batches = client._events
+        client._events = []
+        return {"events": [
+            {"id": m["id"], "type": "message", "message": m}
+            for m in batches[0]
+        ]}
+
+    client.get_events = _events
+    monkeypatch.setattr(direct_mod, "load_zulip_credentials",
+                        lambda path: ZulipCredentials(
+                            email="b@test.local", api_key="k",
+                            site="http://127.0.0.1:1"))
+    monkeypatch.setattr(direct_mod, "ZulipClient", lambda **kw: client)
+
+    interface = ZulipDMInterface(ZulipConfig(
+        zuliprc="/x", mode="direct", peer_id=DIEGO_ID,
+        users=[DIEGO_ID], topic_owner_routing=True,
+    ))
+    interface._agent = _ModelAgent(EDI_NAME, "default")
+    await interface.start(None)
+    try:
+        admitted = await interface.poll()
+    finally:
+        await interface.stop()
+
+    # The command is admitted (answered by the DM route, never swallowed by a
+    # gate), and there is no ownership state to consult or fetch.
+    assert [dm.text for dm in admitted] == ["!model"]
+    assert not hasattr(interface, "_dropped_by_owner")
+    assert not hasattr(interface, "_topic_owners")
+    assert client.seed_calls == []
+    assert client.history_calls == []
