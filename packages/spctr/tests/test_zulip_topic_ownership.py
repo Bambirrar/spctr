@@ -1335,13 +1335,14 @@ async def test_model_bare_via_message_route_dropped_for_non_owner():
 # ---------------------------------------------------------------------------
 
 
-async def test_model_switch_via_dispatch_dropped_for_non_owner():
+async def test_model_switch_via_dispatch_dropped_for_non_owner(monkeypatch):
     """AC1-r2, full outcome. Red at base: ``_dispatch`` fast-paths only
     ``!stop``, so the non-owner applies the process-wide switch, answers it
     and writes the override while the owner keeps her profile."""
     opener = _msg("@**EDI** first")
     topics = {_key(): [opener]}
     pointer = _tmpdir("ac1r2") / "model"
+    monkeypatch.setenv("SR2_ACTIVE_MODEL_FILE", str(pointer))
     edi, ea = _model_iface(EDI_NAME, EDI_ID, _ModelClient(topics))
     mir, ma = _model_iface(
         MIRANDA_NAME, MIRANDA_ID,
@@ -1423,8 +1424,9 @@ async def test_ac4_r1_flag_off_bare_listing_pre_bead_text_plus_marker():
 # ---------------------------------------------------------------------------
 
 
-async def test_model_flag_off_switches_with_no_ownership_work():
+async def test_model_flag_off_switches_with_no_ownership_work(monkeypatch):
     pointer = _tmpdir("ac4r1") / "model"
+    monkeypatch.setenv("SR2_ACTIVE_MODEL_FILE", str(pointer))
     client = _ModelClient({}, pointer, writer=lambda: agent.config.active_model)
     iface, agent = _model_iface(EDI_NAME, EDI_ID, client, routing=False)
 
