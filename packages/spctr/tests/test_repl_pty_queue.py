@@ -55,7 +55,7 @@ async def main() -> None:
     async def stream(text):
         print(f"TURN-STARTED:{{text}}", flush=True)
         if text == "turn one":
-            await asyncio.sleep(3.0)  # hold the turn so the follow-up queues
+            await asyncio.Event().wait()  # hold the turn; the test ends it with Ctrl-C
         yield AgentTextDelta(text="resp: " + text)
         yield AgentDone(tool_calls_executed=0)
 
