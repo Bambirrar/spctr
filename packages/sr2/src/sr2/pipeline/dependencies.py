@@ -82,3 +82,15 @@ class Dependencies:
     Mirrors ``run_context_provider``: generic callable, no harness-type
     import in core.
     """
+    skill_content_provider: Callable[[str], str | None] | None = None
+    """Skill-content provider for pipeline components.
+
+    When present, a resolver calls ``provider(name)`` to retrieve the full
+    content text of a skill by name.  The harness supplies the concrete
+    provider; core owns only the generic callable contract.  When ``None``
+    (default), no content is available and component behaviour is unchanged
+    (regression-safe).
+
+    Mirrors ``skill_catalog_provider``: generic callable, no harness-type
+    import in core.
+    """
