@@ -35,3 +35,42 @@ current_session_id: ContextVar[str | None] = ContextVar(
 current_interface: ContextVar[str | None] = ContextVar(
     "spctr_interface", default=None
 )
+
+# Per-interface delivery instructions for media tools (spctr-40). Tool-
+# naming entries contain a ``{tool}`` placeholder: the caller supplies the
+# name from the interface tool contract registered for this turn, or uses
+# the generic fallback when no contract is registered. Keeping the text
+# here, beside the ContextVar, makes the interface identity and its
+# delivery guidance one data source.
+_INTERFACE_DELIVERY_INSTRUCTIONS: dict[str, str] = {
+    "discord": (
+        "deliver via the `{tool}` tool, or place the absolute path in your "
+        "final reply where the image should appear (the interface "
+        "auto-attaches it)"
+    ),
+    "zulip": (
+        "deliver via `{tool}`, include the returned URL in your reply"
+    ),
+    "repl": "tell the user the file path",
+    "tui": "tell the user the file path",
+}
+
+_GENERIC_DELIVERY_INSTRUCTION = "state the absolute path in your reply"
+
+
+def delivery_instruction(
+    interface: str | None, tool_name: str | None
+) -> str:
+    """Return the delivery instruction for this turn's interface.
+
+    ``tool_name`` is the registered interface tool's name, or None when no
+    media tool contract is registered. Interfaces without a media tool use
+    their own instruction; an unknown interface or a missing tool contract
+    uses the generic absolute-path instruction.
+    """
+    if interface in ("repl", "tui"):
+        return _INTERFACE_DELIVERY_INSTRUCTIONS[interface]
+    template = _INTERFACE_DELIVERY_INSTRUCTIONS.get(interface)
+    if template is None or tool_name is None:
+        return _GENERIC_DELIVERY_INSTRUCTION
+    return template.format(tool=tool_name)

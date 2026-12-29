@@ -13,6 +13,7 @@ AC3's literal message does (base.yaml order) — not REPL's sorted() form.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -330,7 +331,13 @@ async def test_bare_model_lists_without_switching():
     iface, agent = _iface()
     await _send(iface, "!model")
 
-    assert _reply(iface._client) == f"Available models: {AVAILABLE}"
+    # FR 5 (spctr-27): the listing marks the profile in force, here
+    # "default", and {active} names it.
+    marker = _marker(iface._config)
+    listed = ", ".join(
+        f"{name}{marker}" if name == "default" else name for name in PROFILES
+    )
+    assert _reply(iface._client) == f"Available models: {listed} (active: default)"
     assert agent.config.active_model == "default"
     assert iface._active_model_override is None
 
@@ -384,7 +391,9 @@ CUSTOM = {
 def test_defaults_equal_previous_literals():
     config = ZulipConfig(zuliprc="/unused.zuliprc")
     assert config.model_none_message == "No models are configured."
-    assert config.model_list_message == "Available models: {names}"
+    assert config.model_list_message == (
+        "Available models: {names} (active: {active})"
+    )
     assert config.model_unknown_message == (
         "Unknown model '{name}'. Available: {names}"
     )
@@ -407,7 +416,10 @@ async def test_custom_none_message():
 async def test_custom_list_message():
     iface, _ = _custom_iface()
     await _send(iface, "!model")
-    assert _reply(iface._client) == f"LIST<{AVAILABLE}>"
+    # A custom template without {active} still renders, and still marks.
+    assert _reply(iface._client) == (
+        f"LIST<{', '.join(f'{n}{_marker(iface._config)}' if n == 'default' else n for n in PROFILES)}>"
+    )
 
 
 async def test_custom_unknown_message():
@@ -422,3 +434,227 @@ async def test_custom_switched_message():
     await _send(iface, "!model coding")
     assert _reply(iface._client) == "SW<coding>"
     assert agent.config.active_model == "coding"
+
+
+# ---------------------------------------------------------------------------
+# spctr-27 — the bare listing marks the profile in force (FR 5), every reply
+# text stays a config field (FR 8), and the marker never leaks onto a
+# switch or unknown reply.
+#
+# The rows of the bead's case table that gate ``!model`` on topic ownership
+# (AC1–AC4) live in ``test_zulip_topic_ownership.py``, where the two-bot
+# ownership harness already exists; the rows here are the flag-off listing,
+# the marker's scope and the FR 8 docs pin.
+# ---------------------------------------------------------------------------
+
+# The five reply/listing texts the bead's config surface names.
+MODEL_TEXT_FIELDS = (
+    "model_none_message",
+    "model_list_message",
+    "model_unknown_message",
+    "model_switched_message",
+    "model_active_marker",
+)
+
+
+def _marker(config=None) -> str:
+    """The marker text *config* declares, or the spec's default.
+
+    ``model_active_marker`` is the field this bead adds; until it exists
+    the spec's Interfaces value (``" ← active"``) is the marker under test,
+    and once it exists this reads the real configured value, so an
+    implementer who ships a different default fails the field/default test
+    above rather than passing these listings by accident.
+    """
+    config = config or ZulipConfig(zuliprc="/unused.zuliprc")
+    return getattr(config, "model_active_marker", " ← active")
+
+
+def test_model_text_fields_exist_on_zulip_config_with_spec_defaults():
+    """FR 8: the five reply/listing texts are ``ZulipConfig`` fields.
+
+    Asserted one field per statement so a missing field names itself rather
+    than hiding behind the whole set.
+    """
+    assert "model_none_message" in ZulipConfig.model_fields
+    assert "model_list_message" in ZulipConfig.model_fields
+    assert "model_unknown_message" in ZulipConfig.model_fields
+    assert "model_switched_message" in ZulipConfig.model_fields
+    assert "model_active_marker" in ZulipConfig.model_fields
+
+
+def test_model_text_fields_documented_in_reference_and_example():
+    """FR 8 / AC5-r1: each of the five texts owns a row in the Zulip field
+    table of ``docs/CONFIG-REFERENCE.md`` and a named entry in
+    ``config.example.yaml``.
+
+    ``test_zulip_config_docs.py`` enforces this mechanically for every
+    ``ZulipConfig`` field once the fields land (a new field without a row
+    fails it), so this is the narrow pin naming the five texts this bead
+    owns: the field-table scope and the example-block line form are read the
+    same way that test reads them, and it fails with these field names when
+    one of them ships undocumented. At this bead's base only
+    ``model_active_marker`` lacks a row and an example entry. That row and
+    entry must name the post-bead default — FR 8 documents the reply texts,
+    and the ``model_list_message`` row's and example entry's *wording*
+    (``{names} (active: {active})``) is checked by role G against the
+    spec's Interfaces block, not mechanically here.
+    """
+    root = Path(__file__).resolve().parents[1]
+    reference = (root / "docs" / "CONFIG-REFERENCE.md").read_text()
+    start = reference.index("## Zulip Interface")
+    end = reference.index("## Reminders")
+    rows = {
+        line.strip().strip("|").split("|")[0].strip().strip("`")
+        for line in reference[start:end].splitlines()
+        if line.startswith("|")
+    }
+    undocumented = [name for name in MODEL_TEXT_FIELDS if name not in rows]
+    assert undocumented == [], (
+        f"!model texts with no row in the CONFIG-REFERENCE Zulip field "
+        f"table: {undocumented}"
+    )
+    example = (root / "config.example.yaml").read_text()
+    unlisted = [
+        name for name in MODEL_TEXT_FIELDS
+        if not any(
+            line.lstrip().startswith(f"#   {name}:")
+            or line.lstrip().startswith(f"#  {name}:")
+            for line in example.splitlines()
+        )
+    ]
+    assert unlisted == [], (
+        f"!model texts absent from the stream-mode example block in "
+        f"config.example.yaml: {unlisted}"
+    )
+
+
+async def test_active_resolves_through_the_in_process_override():
+    """``{active}`` is the profile in force after the interface's in-process
+    override — the agent's ``active_model``, not the on-disk value."""
+    iface, agent = _iface(active_model="default")
+    await _send(iface, "!model uncensored")
+    assert agent.config.active_model == "uncensored"
+
+    await _send(iface, "!model")
+    listing = iface._client.sends[-1]["content"]
+    assert f"uncensored{_marker(iface._config)}" in listing
+    assert "(active: uncensored)" in listing
+
+
+async def test_bare_model_lists_declaration_order_marks_active_full_row():
+    """AC2-r1's full outcome in one literal: ``{names}`` in declaration
+    order, ``{active}`` the profile in force, the marker on that entry only,
+    and nothing switched."""
+    iface, agent = _iface(active_model="coding")
+    await _send(iface, "!model")
+
+    marker = _marker(iface._config)
+    expected = "Available models: " + ", ".join(
+        f"{name}{marker}" if name == "coding" else name for name in PROFILES
+    ) + " (active: coding)"
+    assert _reply(iface._client) == expected
+    # Nothing switched, and no override was recorded.
+    assert agent.applied == []
+    assert agent.config.active_model == "coding"
+    assert iface._active_model_override is None
+
+
+async def test_ac3_r1_switch_reply_then_bare_listing_marks_new_active():
+    """AC3-r1 literally: ``!model instruct`` answers
+    ``Switched to model 'instruct'.`` (the config's own text, so a
+    deployment that reworded it still names the new profile), the switch is
+    applied process-wide through ``apply_config``, and the bare ``!model``
+    that follows marks ``instruct`` — the marker moved with the profile in
+    force, not with the on-disk value."""
+    iface, agent = _iface(active_model="default")
+    await _send(iface, "!model instruct")
+
+    assert _reply(iface._client) == "Switched to model 'instruct'."
+    assert agent.applied == ["instruct"], "the switch goes through apply_config"
+    assert agent.config.active_model == "instruct"
+
+    # A deployment's own wording still names the newly active profile (FR 6).
+    iface._config = iface._config.model_copy(
+        update={"model_switched_message": "SW<{name}>"}
+    )
+    await _send(iface, "!model coding")
+    assert iface._client.sends[-1]["content"] == "SW<coding>"
+
+    # The listing that follows marks the profile the switch put in force.
+    marker = _marker(iface._config)
+    await _send(iface, "!model")
+    listed = ", ".join(
+        f"{name}{marker}" if name == "coding" else name for name in PROFILES
+    )
+    assert iface._client.sends[-1]["content"] == (
+        f"Available models: {listed} (active: coding)"
+    )
+    assert agent.config.active_model == "coding"
+
+
+async def test_ac3_r1_unknown_reply_then_listing_still_marks_the_old_active():
+    """AC3-r1's shape one step further: a failed switch leaves the profile in
+    force unchanged, and the listing that follows still marks that profile —
+    so only a real switch moves the marker. The literal switch reply of the
+    row is pinned in ``test_ac1_valid_profile_switches_model`` /
+    ``test_marker_never_reaches_switch_or_unknown_reply``."""
+    iface, agent = _iface(active_model="coding")
+    await _send(iface, "!model nosuch")
+    assert iface._client.sends[0]["content"] == (
+        f"Unknown model 'nosuch'. Available: {AVAILABLE}"
+    )
+    assert agent.config.active_model == "coding"
+    assert iface._active_model_override is None
+
+    await _send(iface, "!model")
+    listing = iface._client.sends[-1]["content"]
+    marker = _marker(iface._config)
+    assert listing == "Available models: " + ", ".join(
+        f"{name}{marker}" if name == "coding" else name for name in PROFILES
+    ) + " (active: coding)"
+
+
+async def test_marker_never_reaches_switch_or_unknown_reply():
+    """FR 5 scopes ``model_active_marker`` to the bare listing: neither the
+    switch reply nor the unknown reply gains it — their base texts, pinned
+    in ``test_defaults_equal_previous_literals`` and
+    ``test_ac3_unknown_profile_lists_available``, stay exact."""
+    iface, agent = _iface(active_model="coding")
+    await _send(iface, "!model coding")
+    assert _reply(iface._client) == "Switched to model 'coding'."
+    assert agent.config.active_model == "coding"
+
+    iface2, agent2 = _iface(active_model="coding")
+    await _send(iface2, "!model nosuch")
+    assert iface2._client.sends[0]["content"] == (
+        f"Unknown model 'nosuch'. Available: {AVAILABLE}"
+    )
+    assert agent2.config.active_model == "coding"
+
+
+async def test_custom_list_message_marks_active_and_stays_config_driven():
+    """A deployment's own texts keep driving the reply (FR 5, FR 8): the
+    listing template is read from the config at reply time, its ``{active}``
+    placeholder is filled, the marker is the config's own, and a template
+    that omits ``{active}`` still renders."""
+    iface, _ = _iface(active_model="coding")
+    iface._config = iface._config.model_copy(update={
+        "model_list_message": "MODELS[{names}]|{active}",
+        "model_active_marker": "*",
+    })
+    await _send(iface, "!model")
+    marked = [f"{name}*" if name == "coding" else name for name in PROFILES]
+    assert _reply(iface._client) == f"MODELS[{', '.join(marked)}]|coding"
+
+    # A config whose template omits {active} still renders (FR 5).
+    iface2, _ = _iface(active_model="coding")
+    iface2._config = iface2._config.model_copy(
+        update={"model_list_message": "MODELS[{names}]"}
+    )
+    await _send(iface2, "!model")
+    marked = [
+        f"{name}{_marker(iface2._config)}" if name == "coding" else name
+        for name in PROFILES
+    ]
+    assert _reply(iface2._client) == f"MODELS[{', '.join(marked)}]"
