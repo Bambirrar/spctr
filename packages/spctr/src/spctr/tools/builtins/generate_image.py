@@ -28,6 +28,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from spctr.interfaces.interface_tools import current_interface_tool
+from spctr.session_identity import current_interface, delivery_instruction
 from spctr.tools.builtins.comfyui_client import ComfyUIClient, ComfyUIError
 
 if TYPE_CHECKING:
@@ -348,7 +350,12 @@ class GenerateImageTool:
                 workflow, self.output_dir, prefix="spctr"
             )
 
-            return str(image_path)
+            contract = current_interface_tool()
+            instruction = delivery_instruction(
+                current_interface.get(),
+                contract.name if contract is not None else None,
+            )
+            return f"{image_path}\n{instruction}"
 
         except ComfyUIError as exc:
             logger.error("ComfyUI error during image generation: %s", exc)
