@@ -25,7 +25,6 @@ holds no path-shape flag and no sqlite fallback.
 """
 from __future__ import annotations
 
-import asyncio
 import inspect
 import re
 import sqlite3
@@ -46,6 +45,7 @@ from spctr.reminders.base_sqlite import SqliteReminderStore
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from reminders_loop_support import _settle  # noqa: E402
 from reminders_turn_support import _in_turn  # noqa: E402
 
 UTC = timezone.utc
@@ -445,10 +445,7 @@ async def test_sel4_runtime_wiring_serves_a_legacy_sqlite_store(tmp_path: Path):
     )
     await loop.start()
     try:
-        for _ in range(10):
-            await asyncio.sleep(0.02)
-            if sends:
-                break
+        await _settle(loop)
     finally:
         await loop.stop()
 
