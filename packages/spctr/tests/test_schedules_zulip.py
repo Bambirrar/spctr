@@ -255,19 +255,19 @@ class TestZulipCreateSeam:
 
                 session = _ToolSession(
                     tool, action="create", cron="0 7 * * *", type="command",
-                    command="echo hi", channel="#Dev-Notes",
+                    command="echo hi", channel="#Dev-Notes", label="daily-note",
                 )
                 await interface._run_turn(session, 42, "plan", _message(8))
                 assert session.results == [
-                    "Schedule s1 set: Tue 07:00 MST in #dev-notes > schedules "
+                    "Schedule daily-note set: Tue 07:00 MST in #dev-notes > schedules "
                     "(command: echo hi)"
                 ]
-                keys = _frontmatter(store_dir / "s1.md")
+                keys = _frontmatter(store_dir / "daily-note.md")
                 assert keys["platform"] == "zulip"
                 assert keys["channel"] == "55"
                 assert keys["topic"] == "schedules"
                 assert keys["requester_id"] == "8"
-                row = agent.schedules.store.get("s1")
+                row = agent.schedules.store.get("daily-note")
                 assert (row.platform, row.dest_channel_id, row.topic) == (
                     "zulip", "55", "schedules",
                 )
@@ -275,7 +275,7 @@ class TestZulipCreateSeam:
                 listing = _ToolSession(tool, action="list")
                 await interface._run_turn(listing, 42, "plan", _message(8))
                 assert listing.results == [
-                    "s1 Tue 2030-01-08 07:00 MST cron=0 7 * * * "
+                    "daily-note Tue 2030-01-08 07:00 MST cron=0 7 * * * "
                     "#dev-notes > schedules command: echo hi [never run]"
                 ]
                 # The scope is the turn's own: nothing leaks after it.
@@ -352,12 +352,12 @@ class TestZulipCreateTool:
             command="echo standup", topic="standup",
         )
         assert result == (
-            "Schedule s1 set: Mon 09:00 MST in #spctr > standup "
+            "Schedule echo-standup set: Mon 09:00 MST in #spctr > standup "
             "(command: echo standup)"
         )
-        keys = _frontmatter(tmp_path / "schedules" / "s1.md")
+        keys = _frontmatter(tmp_path / "schedules" / "echo-standup.md")
         assert (keys["platform"], keys["channel"], keys["topic"]) == ("zulip", "42", "standup")
-        assert store.get("s1").topic == "standup"
+        assert store.get("echo-standup").topic == "standup"
 
     async def test_default_topic_comes_from_the_origin(self, tmp_path):
         """AC47-r1: with no ``topic`` the origin's configured default is
@@ -366,7 +366,7 @@ class TestZulipCreateTool:
         tool = _tool(store)
         schedule_turn_scope.set(ScheduleTurnScope(origin=_zulip_origin("ops-board")))
         await tool(action="create", cron="0 9 * * 1", type="command", command="echo x")
-        assert _frontmatter(tmp_path / "schedules" / "s1.md")["topic"] == "ops-board"
+        assert _frontmatter(tmp_path / "schedules" / "echo-x.md")["topic"] == "ops-board"
 
     async def test_discord_create_stores_no_topic(self, tmp_path):
         """A Discord create is unchanged: no ``topic`` key, even if given."""
@@ -377,9 +377,9 @@ class TestZulipCreateTool:
             action="create", cron="0 9 * * 1", type="command",
             command="echo x", topic="standup",
         )
-        assert result == "Schedule s1 set: Mon 09:00 MST in #general (command: echo x)"
-        assert "topic" not in _frontmatter(tmp_path / "schedules" / "s1.md")
-        assert store.get("s1").topic == ""
+        assert result == "Schedule echo-x set: Mon 09:00 MST in #general (command: echo x)"
+        assert "topic" not in _frontmatter(tmp_path / "schedules" / "echo-x.md")
+        assert store.get("echo-x").topic == ""
 
 
 # ---------------------------------------------------------------------------
@@ -484,9 +484,9 @@ class TestListFromDiscord:
         await discord_tool(action="create", cron="0 8 * * *", type="command", command="echo d")
         out = await discord_tool(action="list")
         assert out == (
-            "s2 Mon 2030-01-07 08:00 MST cron=0 8 * * * "
+            "echo-d Mon 2030-01-07 08:00 MST cron=0 8 * * * "
             "#100 command: echo d [never run]\n"
-            "s1 Tue 2030-01-08 07:00 MST cron=0 7 * * * "
+            "echo-z Tue 2030-01-08 07:00 MST cron=0 7 * * * "
             "#42 > standup command: echo z [never run]"
         )
 

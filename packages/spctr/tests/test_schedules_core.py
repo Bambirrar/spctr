@@ -159,19 +159,26 @@ def _make_schedule(**kwargs) -> Schedule:
 
 
 class TestStore:
-    def test_create_assigns_sequential_ids(self, tmp_path):
+    def test_create_assigns_derived_stems(self, tmp_path):
+        """spc-1172 (FR43): ids are label-derived stems, not ``s<N>``.
+
+        Two creates under the fixture default label (``"test"``) get the
+        stem ``test`` and its ``-2`` collision suffix (was
+        ``test_create_assigns_sequential_ids``; the assertion shape — two
+        creates, two distinct ids — is unchanged, only its expected form).
+        """
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         id1 = store.create(_make_schedule())
         id2 = store.create(_make_schedule())
-        assert id1 == "s1"
-        assert id2 == "s2"
+        assert id1 == "test"
+        assert id2 == "test-2"
 
     def test_due_returns_active_past_schedules(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         store.create(_make_schedule(next_run_at=NOW - timedelta(minutes=1)))
         due = store.due(NOW)
         assert len(due) == 1
-        assert due[0].id == "s1"
+        assert due[0].id == "test"
 
     def test_due_excludes_future(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
@@ -189,27 +196,27 @@ class TestStore:
 
     def test_claim_atomic(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(next_run_at=NOW - timedelta(minutes=1)))
-        assert store.claim("s1") is True
+        sid = store.create(_make_schedule(next_run_at=NOW - timedelta(minutes=1)))
+        assert store.claim(sid) is True
         # Second claim fails — next_run_at already moved
-        assert store.claim("s1") is False
+        assert store.claim(sid) is False
 
     def test_cancel(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(next_run_at=NOW - timedelta(minutes=1)))
-        assert store.cancel("s1") is True
-        assert store.cancel("s1") is False  # already cancelled
+        sid = store.create(_make_schedule(next_run_at=NOW - timedelta(minutes=1)))
+        assert store.cancel(sid) is True
+        assert store.cancel(sid) is False  # already cancelled
         # Cancelled schedule is not due
         due = store.due(NOW)
         assert len(due) == 0
 
     def test_advance_after_run(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(next_run_at=NOW - timedelta(minutes=1)))
-        store.claim("s1")
+        sid = store.create(_make_schedule(next_run_at=NOW - timedelta(minutes=1)))
+        store.claim(sid)
         next_time = NOW + timedelta(days=1)
-        store.advance_after_run("s1", next_time, NOW, "ok", None)
-        row = store.get("s1")
+        store.advance_after_run(sid, next_time, NOW, "ok", None)
+        row = store.get(sid)
         assert row.next_run_at == next_time
         assert row.last_status == "ok"
 
@@ -331,7 +338,9 @@ class TestToolCreateValidation:
         ))
         try:
             result = await tool(action="create", cron="0 7 * * *", type="command", command="echo hi")
-            assert "Schedule s1 set" in result
+            # spc-1172 (FR43): a create with no label stems from the
+            # payload's first words — here "echo hi".
+            assert "Schedule echo-hi set" in result
             rows = store.list_for_agent("miranda")
             assert len(rows) == 1
         finally:
@@ -356,7 +365,7 @@ class TestAC21FireOnce:
             next_run_at=NOW - timedelta(seconds=1),
             payload=json.dumps({"command": "echo hello", "cwd": str(tmp_path)}),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -366,7 +375,7 @@ class TestAC21FireOnce:
         await engine._poll_once()
 
         # It ran: next_run_at advanced
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.next_run_at > NOW
         assert row.last_status == "ok"
         # No failure post
@@ -374,7 +383,7 @@ class TestAC21FireOnce:
 
         # Second poll: not due again
         await engine._poll_once()
-        row2 = store.get("s1")
+        row2 = store.get(sid)
         assert row2.next_run_at == row.next_run_at  # unchanged
 
 
@@ -447,7 +456,7 @@ class TestAC22Failure:
             next_run_at=NOW - timedelta(seconds=1),
             payload=json.dumps({"command": str(script), "cwd": str(tmp_path)}),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -462,7 +471,7 @@ class TestAC22Failure:
         assert "something broke" in sent[0][1]
 
         # Schedule stays active with next_run advanced
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.status == "active"
         assert row.next_run_at > NOW
         assert row.last_status == "failed"
@@ -484,7 +493,7 @@ class TestAC22Failure:
             next_run_at=NOW - timedelta(seconds=1),
             payload=json.dumps({"command": str(script), "cwd": str(tmp_path)}),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -497,7 +506,7 @@ class TestAC22Failure:
         assert len(sent) == 1
         assert "⚠️" in sent[0][1]
         assert "timed out" in sent[0][1]
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.status == "active"
 
 
@@ -518,7 +527,7 @@ class TestAC23Success:
             next_run_at=NOW - timedelta(seconds=1),
             payload=json.dumps({"command": "echo all good", "cwd": str(tmp_path)}),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -528,7 +537,7 @@ class TestAC23Success:
         await engine._poll_once()
 
         assert len(sent) == 0
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.last_status == "ok"
 
 
@@ -556,8 +565,10 @@ class TestAC24OriginRoot:
             result = await tool(
                 action="create", cron="0 7 * * *", type="command", command="echo"
             )
-            assert "Schedule s1 set" in result
-            row = store.get("s1")
+            # spc-1172 (FR43): unlabeled create stems the payload's first
+            # words — "echo".
+            assert "Schedule echo set" in result
+            row = store.get("echo")
             assert row.dest_channel_id == "555"
             # The channel name is not a file key (FR37); it resolves at
             # load through the seam (spc-996), so the reload is empty.
@@ -583,7 +594,7 @@ class TestAC25RunNow:
             next_run_at=NOW + timedelta(days=1),  # future — not due
             payload=json.dumps({"command": "echo manual", "cwd": str(tmp_path)}),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -592,11 +603,11 @@ class TestAC25RunNow:
         )
 
         # Get the schedule and run it now
-        row = store.get("s1")
+        row = store.get(sid)
         await engine.execute_now(row)
 
         # It executed (last_status updated)
-        updated = store.get("s1")
+        updated = store.get(sid)
         assert updated.last_status == "ok"
         # next_run_at is the next cron occurrence after NOW (tomorrow 7am)
         assert updated.next_run_at > NOW
@@ -611,8 +622,8 @@ class TestAC26Cancel:
     async def test_cancel_prevents_fire(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         sched = _make_schedule(next_run_at=NOW - timedelta(seconds=1))
-        store.create(sched)
-        store.cancel("s1")
+        sid = store.create(sched)
+        store.cancel(sid)
 
         sent: list[tuple[str, str]] = []
 
@@ -670,11 +681,14 @@ class TestAC27EngineContinues:
         script_ok.write_text("#!/bin/sh\necho ok")
         script_ok.chmod(script_ok.stat().st_mode | stat.S_IEXEC)
 
-        store.create(_make_schedule(
+        # Both carry distinct labels so their FR43 stems are distinct.
+        id_fail = store.create(_make_schedule(
+            label="failing job",
             next_run_at=NOW - timedelta(seconds=2),
             payload=json.dumps({"command": str(script_fail), "cwd": str(tmp_path)}),
         ))
-        store.create(_make_schedule(
+        id_ok = store.create(_make_schedule(
+            label="working job",
             next_run_at=NOW - timedelta(seconds=1),
             payload=json.dumps({"command": str(script_ok), "cwd": str(tmp_path)}),
         ))
@@ -690,8 +704,8 @@ class TestAC27EngineContinues:
         assert any("⚠️" in c for _, c in sent)
         # Second ran and succeeded → no extra warning for it
         # Both advanced
-        row1 = store.get("s1")
-        row2 = store.get("s2")
+        row1 = store.get(id_fail)
+        row2 = store.get(id_ok)
         assert row1.next_run_at > NOW
         assert row2.next_run_at > NOW
         assert row1.last_status == "failed"
@@ -731,13 +745,13 @@ class TestAC28PlatformScoped:
     @pytest.mark.asyncio
     async def test_claim_platform_scoped(self, tmp_path):
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
-        store.create(_make_schedule(
+        sid = store.create(_make_schedule(
             next_run_at=NOW - timedelta(seconds=1), platform="zulip",
         ))
         # Discord claim should fail on a zulip row
-        assert store.claim("s1", platform="discord") is False
+        assert store.claim(sid, platform="discord") is False
         # Zulip claim should succeed
-        assert store.claim("s1", platform="zulip") is True
+        assert store.claim(sid, platform="zulip") is True
 
 
 # ---------------------------------------------------------------------------
