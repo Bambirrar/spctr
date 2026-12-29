@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -101,8 +102,13 @@ class GuardTool:
         collected test id so we can compare against authored names.
         """
         try:
-            proc = await asyncio.create_subprocess_shell(
-                f"cd {test_dir} && python -m pytest --collect-only -q 2>&1",
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "-q",
+                cwd=test_dir,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 # Own session/process group: on timeout or cancellation the
