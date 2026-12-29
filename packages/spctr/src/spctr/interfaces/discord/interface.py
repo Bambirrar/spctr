@@ -521,9 +521,10 @@ class DiscordInterface:
       getattr(agent, "schedules", None),
       send=send,
       platform="discord",
+      # FR10/FR11 (spc-186): the post-construction seam seats the
+      # guild-scoped channel resolver on the schedule tool. The Runtime
+      # built this tool before any interface existed to register one.
       channel_resolver=self._resolve_channel,
-      invalid_notice_channel_id=schedules.invalid_notice_channel_id,
-      texts=schedules.texts,
     )
     if engine is None:
       return

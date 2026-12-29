@@ -1060,8 +1060,6 @@ class ZulipInterface:
             channel_resolver=self._resolve_channel,
             channel_namer=self._schedule_channel_name,
             on_runs_changed=self._schedule_runs_changed,
-            invalid_notice_channel_id=schedules.invalid_notice_channel_id,
-            texts=schedules.texts,
         )
         if engine is None:
             return
