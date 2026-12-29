@@ -1043,6 +1043,22 @@ class ZulipInterface:
         this interface keeps its send seam, lock and stamp.
         """
 
+        schedules = getattr(agent, "schedules", None)
+        if schedules is None:
+            logger.info(
+                "schedules engine not started: agent has no schedules handle "
+                "(config loaded without agent.schedules?)"
+            )
+            return
+        if not asyncio.iscoroutinefunction(
+            getattr(schedules.store, "recover_claimed_async", None)
+        ):
+            logger.warning(
+                "schedules engine not started: store.recover_claimed_async is "
+                "missing or not a coroutine function"
+            )
+            return
+
         async def send(row: Schedule, content: str) -> None:
             # Raised, not swallowed: the engine logs a failed post. A row
             # without ``topic`` falls back to schedules.zulip_topic.
@@ -1054,15 +1070,17 @@ class ZulipInterface:
             )
 
         engine = start_platform_engine(
-            getattr(agent, "schedules", None),
+            schedules,
             send=send,
             platform="zulip",
             channel_resolver=self._resolve_channel,
             channel_namer=self._schedule_channel_name,
-            on_runs_changed=self._schedule_runs_changed,
         )
         if engine is None:
             return
+        # spc-1136: the Zulip idle-TTL observer is interface-specific, so
+        # it is seated on the engine after the shared construction.
+        engine._on_runs_changed = self._schedule_runs_changed
         self._schedules_engine = engine
         self._schedules_stamp = getattr(agent, "schedules_stamped", 0)
         self._schedules_start_task = asyncio.ensure_future(engine.start())

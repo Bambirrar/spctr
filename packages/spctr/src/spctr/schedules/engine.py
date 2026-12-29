@@ -563,7 +563,6 @@ def start_platform_engine(
     platform: str,
     channel_resolver: Callable[..., Any] | None = None,
     channel_namer: Callable[..., Any] | None = None,
-    on_runs_changed: Callable[[int], None] | None = None,
 ) -> ScheduleEngine | None:
     """Build and wire a platform-scoped engine from an agent's schedules handle.
 
@@ -572,8 +571,7 @@ def start_platform_engine(
     When present, the tool receives the engine (for ``run_now``) plus the
     given resolver and namer seams (FR47). The invalid-file notice fallback
     (``invalid_notice_channel_id``) and notice texts are read from the
-    handle itself (main-branch behaviour, spc-06fb4f3); ``on_runs_changed``
-    forwards the spc-1136 runs observer.
+    handle itself (main-branch behaviour, spc-06fb4f3).
     """
     if schedules is None:
         return None
@@ -590,7 +588,6 @@ def start_platform_engine(
         command_timeout=schedules.command_timeout,
         agent_timeout=schedules.agent_timeout,
         platform=platform,
-        on_runs_changed=on_runs_changed,
         invalid_notice_channel_id=getattr(schedules, "invalid_notice_channel_id", ""),
         texts=getattr(schedules, "texts", None),
     )

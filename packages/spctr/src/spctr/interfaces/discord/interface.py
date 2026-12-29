@@ -509,6 +509,22 @@ class DiscordInterface:
     (spc-1098); this interface keeps its send seam and stamp.
     """
 
+    schedules = getattr(agent, "schedules", None)
+    if schedules is None:
+      logger.info(
+        "schedules engine not started: agent has no schedules handle "
+        "(config loaded without agent.schedules?)"
+      )
+      return
+    if not asyncio.iscoroutinefunction(
+      getattr(schedules.store, "recover_claimed_async", None)
+    ):
+      logger.warning(
+        "schedules engine not started: store.recover_claimed_async is "
+        "missing or not a coroutine function"
+      )
+      return
+
     async def send(row: Schedule, content: str) -> None:
       # The row's topic is Zulip-only; Discord posts are channel-scoped.
       _message, error = await self._adapter.try_send_message(
@@ -518,7 +534,7 @@ class DiscordInterface:
         raise error
 
     engine = start_platform_engine(
-      getattr(agent, "schedules", None),
+      schedules,
       send=send,
       platform="discord",
       # FR10/FR11 (spc-186): the post-construction seam seats the
