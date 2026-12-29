@@ -46,6 +46,8 @@ ALLOWLIST: dict[str, str] = {
     "repl_queue_cleared": "REPL message queue table (Agent section)",
     "repl_queue_empty": "REPL message queue table (Agent section)",
     "repl_queue_disabled": "REPL message queue table (Agent section)",
+    "repl_queue_help": "REPL message queue table (Agent section)",
+    "repl_queue_clear_help": "REPL message queue table (Agent section)",
     "provenance_store_path": "Live reload > What needs a restart table; agent.resume prose",
     "memory_store_dsn": "Live reload > What needs a restart table",
 }

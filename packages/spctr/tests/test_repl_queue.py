@@ -7,7 +7,7 @@ and the config-off passthrough.
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from rich.console import Console
@@ -76,6 +76,8 @@ def _make_agent(
     agent.config.repl_queue_cleared = "Queue cleared ({count} discarded)."
     agent.config.repl_queue_empty = "Queue is empty."
     agent.config.repl_queue_disabled = "Queue is disabled (repl_queue_enabled: false)."
+    agent.config.repl_queue_help = "list queued messages (typed while a turn is active)"
+    agent.config.repl_queue_clear_help = "discard all queued messages"
     agent.config.repl_handoff_start = "→ {agent} took over · {frame_id}"
     agent.config.repl_handoff_end = "← {agent} · {status} · {duration}"
     agent.config.repl_handoff_stop = "⏹ Stopping {agent}…"
@@ -214,6 +216,22 @@ def test_queue_status_line_nonempty() -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+async def test_help_queue_descriptions_come_from_config() -> None:
+    iface, sink = _make_repl()
+    agent = _make_agent()
+    agent.config.repl_queue_help = "configured list description"
+    agent.config.repl_queue_clear_help = "configured clear description"
+
+    await iface._handle_command(agent, "/help", None)
+
+    out = _output(sink)
+    assert "  /queue        — configured list description" in out
+    assert "  /queue clear  — configured clear description" in out
+    assert "list queued messages (typed while a turn is active)" not in out
+    assert "discard all queued messages" not in out
+
+
+@pytest.mark.asyncio
 async def test_cmd_queue_lists_items_in_order() -> None:
     iface, sink = _make_repl()
     agent = _make_agent()
@@ -247,18 +265,25 @@ async def test_cmd_queue_clear_empties_with_confirmation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cmd_queue_clear_then_never_runs() -> None:
-    """AC4: cleared messages never run — verified via the drain loop."""
+async def test_cmd_queue_clear_then_never_runs(monkeypatch) -> None:
+    """AC4: cleared messages never run through the production drain path."""
     iface, sink = _make_repl()
     agent = _make_agent()
+    session = _FakeSession([EOFError()])
+    iface._running = True
     iface._queue = ["should not run"]
     await iface._cmd_queue(agent, "clear")
     assert iface._queue == []
-    # Simulate the drain: nothing to pop.
-    drained = []
-    while iface._queue:
-        drained.append(iface._queue.pop(0))
-    assert drained == []
+    assert "Queue cleared (1 discarded)." in _output(sink)
+
+    active_turn = AsyncMock()
+    monkeypatch.setattr(iface, "_run_turn", active_turn)
+    # The real drain follows the active turn; clearing before it means no
+    # queued text reaches _run_turn, including through the stream helper.
+    await iface._run_turn_with_queue(agent, "active turn", session)
+
+    active_turn.assert_awaited_once_with(agent, "active turn")
+    assert active_turn.await_args_list[0].args[1] != "should not run"
     assert agent._stream_call_log == []
 
 

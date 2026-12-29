@@ -425,6 +425,8 @@ class SpctrConfig(BaseModel):
     repl_queue_cleared: str = "Queue cleared ({count} discarded)."
     repl_queue_empty: str = "Queue is empty."
     repl_queue_disabled: str = "Queue is disabled (repl_queue_enabled: false)."
+    repl_queue_help: str = "list queued messages (typed while a turn is active)"
+    repl_queue_clear_help: str = "discard all queued messages"
     discord: DiscordConfig | None = None
     zulip: ZulipConfig | None = None
     provenance_store_path: str | None = Field(

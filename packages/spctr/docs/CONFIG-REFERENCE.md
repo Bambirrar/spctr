@@ -153,6 +153,8 @@ Built-in tools to register. Each entry:
 | `repl_queue_cleared` | `Queue cleared ({count} discarded).` | `{count}`. Confirmation printed by `/queue clear`. |
 | `repl_queue_empty` | `Queue is empty.` | No template values. Printed by `/queue` when nothing is queued. |
 | `repl_queue_disabled` | `Queue is disabled (repl_queue_enabled: false).` | No template values. Printed by `/queue` when the queue is switched off. |
+| `repl_queue_help` | `list queued messages (typed while a turn is active)` | No template values. Description shown after `/queue` in `/help`. |
+| `repl_queue_clear_help` | `discard all queued messages` | No template values. Description shown after `/queue clear` in `/help`. |
 
 ### `agent.mcp_servers` (list[McpServerConfig])
 

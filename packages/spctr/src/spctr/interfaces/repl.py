@@ -114,8 +114,8 @@ Commands:
   /resume [| <idx> | <session-id>]  — list archived sessions, or take one over
   /resume more | /resume back  — page through the last /resume listing
   /model [name]  — list models, or switch the active one
-  /queue        — list queued messages (typed while a turn is active)
-  /queue clear  — discard all queued messages
+  /queue        — {repl_queue_help}
+  /queue clear  — {repl_queue_clear_help}
 
 Multiline input: Enter sends the message, Shift+Enter (or Alt+Enter) adds a
 newline.  Shift+Enter only reaches the REPL if your terminal is set to send a
@@ -1467,7 +1467,7 @@ class REPLInterface:
             "/quit": self._cmd_quit,
             "/exit": self._cmd_exit,
             "/new": lambda a: self._cmd_reset(agent),
-            "/help": self._cmd_help,
+            "/help": lambda a: self._cmd_help(agent, a),
             "/tools": lambda a: self._cmd_tools(agent),
             "/history": lambda a: self._cmd_history(agent),
             "/context": lambda a: self._cmd_context(agent),
@@ -1551,9 +1551,15 @@ class REPLInterface:
         self._listing_page = 0
         self.console.print("[green]New session started[/green]")
 
-    async def _cmd_help(self, _arg: str | None) -> None:
+    async def _cmd_help(self, agent: "Agent", _arg: str | None) -> None:
+        config = agent.config
         for line in _HELP.splitlines():
-            self.console.print(line)
+            self.console.print(
+                line.format(
+                    repl_queue_help=config.repl_queue_help,
+                    repl_queue_clear_help=config.repl_queue_clear_help,
+                )
+            )
 
     async def _cmd_tools(self, agent: "Agent") -> None:
         names = agent.registry.list_names()

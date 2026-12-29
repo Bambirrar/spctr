@@ -143,6 +143,8 @@ repl_queue_list_item: "  {index}. {preview}"
 repl_queue_cleared: "Queue cleared ({count} discarded)."
 repl_queue_empty: "Queue is empty."
 repl_queue_disabled: "Queue is disabled (repl_queue_enabled: false)."
+repl_queue_help: "list queued messages (typed while a turn is active)"
+repl_queue_clear_help: "discard all queued messages"
 
 # LLM endpoints. "default" is required. Additional named endpoints are optional.
 models:
