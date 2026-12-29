@@ -53,6 +53,7 @@ async def main() -> None:
     agent.apply_config = MagicMock()
 
     async def stream(text):
+        print(f"TURN-STARTED:{{text}}", flush=True)
         if text == "turn one":
             await asyncio.sleep(3.0)  # hold the turn so the follow-up queues
         yield AgentTextDelta(text="resp: " + text)
@@ -158,7 +159,9 @@ def test_ctrl_c_midturn_on_real_prompt_stops_turn_and_drains_queue() -> None:
 
         drv.type_str("turn one")
         drv.send(b"\r")
-        drv.wait_for("You: turn one", 15)
+        # Current main persists the submitted input row through prompt_toolkit
+        # and deliberately prints no separate ``You:`` echo (spctr-34).
+        drv.wait_for("TURN-STARTED:turn one", 15)
 
         # While turn one streams, submit a follow-up: it must be captured.
         drv.type_str("follow-up")
@@ -170,7 +173,9 @@ def test_ctrl_c_midturn_on_real_prompt_stops_turn_and_drains_queue() -> None:
         drv.wait_for("Turn stopped.", 15)
 
         # The loop survived the interrupt: the queued follow-up still runs.
-        drv.wait_for("You: follow-up", 15)
+        # Its prompt_toolkit input row is persisted by the real prompt; no
+        # separate ``You:`` echo is required by current main's REPL contract.
+        drv.wait_for("TURN-STARTED:follow-up", 15)
         drv.wait_for("resp: follow-up", 15)
 
         # The idle prompt is back and answers a clean EOF: the process exits
@@ -183,8 +188,9 @@ def test_ctrl_c_midturn_on_real_prompt_stops_turn_and_drains_queue() -> None:
             f"child exited {drv.proc.returncode} — the loop did not survive:\n{out}"
         )
         assert "Turn stopped." in out
-        assert "You: follow-up" in out
+        assert "TURN-STARTED:follow-up" in out
         assert "resp: follow-up" in out
+        assert not any(line.startswith("You:") for line in out.splitlines())
         assert "KeyboardInterrupt" not in out
     finally:
         drv.close()
