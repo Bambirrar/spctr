@@ -51,6 +51,22 @@ CLAIM_SENTINEL = "9999-12-31T23:59:59+00:00"
 # uppercase stems are invalid files, never silently folded).
 _ID_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
+# FR43: the stem body (a file stem minus its ``.md``) never exceeds this
+# many characters.  Slugs are trimmed to it before any collision suffix
+# is appended.
+_STEM_BODY_MAX = 40
+
+
+def _slug(text: str) -> str:
+    """FR43 slug: lowercase, runs of non-alphanumerics to single hyphens,
+    leading/trailing hyphens trimmed, body at most ``_STEM_BODY_MAX``.
+
+    Returns ``""`` when nothing slugifiable remains, so the caller can
+    fall back (the payload's first words) or refuse the create.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug[:_STEM_BODY_MAX].rstrip("-")
+
 # FR40: keys the store owns.  User keys are config; runtime keys are
 # engine-owned and rewritten after each run.  Any other key is
 # "user-space": accepted and preserved, never clobbered.  These are the
@@ -560,6 +576,23 @@ class ScheduleStore:
             "eol": doc["eol"],
         }
 
+    @staticmethod
+    def _payload_slug(row: Schedule) -> str:
+        """FR43 fallback word source: the payload's first words.
+
+        A command payload contributes its ``command`` text, an agent
+        payload its ``instruction``; the words are slugged through the
+        same rule as a label.  A malformed or unparseable payload slugs
+        to ``""`` (never crashes the create); the both-empty rule is the
+        caller's.
+        """
+        try:
+            payload = json.loads(row.payload)
+        except (TypeError, ValueError):
+            return ""
+        word = payload.get("command") or payload.get("instruction") or ""
+        return _slug(word) if isinstance(word, str) else ""
+
     def _render_row(self, row: Schedule) -> str:
         """Render a fresh file from a Schedule (create path)."""
         values: dict[str, object] = dict(
@@ -658,27 +691,50 @@ class ScheduleStore:
     # ---- sync core ----
 
     def create(self, row: Schedule) -> str:
-        """Insert an active schedule. Returns the assigned ``s<N>`` ID.
+        """Insert an active schedule. Returns the FR43-derived stem ID.
 
-        The incoming ``row.id`` is a placeholder and ignored: the ID is
-        the next free ``s<N>`` stem under the exclusive lock (highest
-        numeric suffix among existing ``s<N>.md`` files + 1, starting at
-        ``s1``), so a create never overwrites an existing file.  The
-        FR43 label→stem generation for hand-meaningful names is a later
-        slice.
+        The incoming ``row.id`` is a placeholder and ignored: the stem is
+        derived from ``row.label`` (lowercase, runs of non-alphanumerics
+        to single hyphens, trimmed to the 40-character body), falling
+        back to a slug of the payload's first words (the command payload's
+        ``command`` text, or the agent payload's ``instruction``) when the
+        label slugs to nothing.  A colliding stem takes a ``-2``, ``-3``,
+        … suffix; when the base stem already fills the 40-character body
+        the suffix replaces tail characters so the total stays within it.
+        Every generated stem satisfies ``_ID_STEM_RE`` (checked through
+        the ``_stem_path`` seam, the single source of truth).  A create
+        never overwrites an existing file; label and payload both slugging
+        to empty raises ``ValueError`` instead of writing.
         """
         text = self._render_row(row)
+        base = _slug(row.label) or self._payload_slug(row)
+        if not base:
+            raise ValueError(
+                "cannot derive a stem: both label and payload slug to "
+                "nothing (FR43)"
+            )
         with self._lock():
-            next_n = 1
-            for path in self._dir.glob("*.md"):
-                stem = path.name[:-3]
-                if not stem.startswith("s"):
-                    continue
-                try:
-                    next_n = max(next_n, int(stem[1:]) + 1)
-                except ValueError:
-                    continue
-            new_id = f"s{next_n}"
+            stems = {
+                path.name[:-3] for path in self._dir.glob("*.md")
+            }
+            new_id = base
+            if new_id in stems:
+                n = 2
+                while True:
+                    suffix = f"-{n}"
+                    # A base at the 40-character body cap keeps the
+                    # suffixed stem within it by replacing tail
+                    # characters; a shorter base appends as is.
+                    candidate = base[: max(0, _STEM_BODY_MAX - len(suffix))] + suffix
+                    if candidate not in stems:
+                        new_id = candidate
+                        break
+                    n += 1
+            if self._stem_path(new_id) is None:  # FR43 seam: validity guard
+                raise ValueError(
+                    f"derived stem {new_id!r} does not satisfy the FR43 "
+                    "stem rule"
+                )
             self._replace(f"{new_id}.md", text)
         return new_id
 
