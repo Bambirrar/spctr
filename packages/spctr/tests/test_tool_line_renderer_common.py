@@ -20,7 +20,11 @@ from pathlib import Path
 import pytest
 
 from spctr.interfaces import common
-from spctr.interfaces.common import render_progress_message, render_tool_line
+from spctr.interfaces.common import (
+    ResponseParts,
+    render_progress_message,
+    render_tool_line,
+)
 
 #: The pre-bead literals this extraction must reproduce byte-for-byte.
 START_LINE = "▶ `terminal` - `{'command': 'ls'}`"
@@ -29,6 +33,40 @@ ERROR_LINE = "✖ `terminal` - `bad`"
 THINKING = "⏳ Thinking..."
 
 _INTERFACES_ROOT = Path(inspect.getsourcefile(common)).parent
+
+
+# ---------------------------------------------------------------------------
+# ResponseParts — spctr-150 tool-interruption paragraph breaks
+# ---------------------------------------------------------------------------
+
+
+def _render_parts(events):
+    parts = ResponseParts()
+    for kind, value in events:
+        if kind == "text":
+            parts.text(value)
+        else:
+            parts.tool_call()
+    return "".join(parts)
+
+
+@pytest.mark.parametrize(
+    "events, expected",
+    [
+        ([("text", "A."), ("tool", None), ("text", "B.")], "A.\n\nB."),
+        ([("text", "A.\n"), ("tool", None), ("text", "\nB.")], "A.\n\nB."),
+        ([("text", "A"), ("text", "B"), ("text", "C")], "ABC"),
+        ([("text", "A."), ("tool", None), ("tool", None),
+          ("text", "B.")], "A.\n\nB."),
+        ([("tool", None), ("text", "A."), ("tool", None)], "A."),
+        ([("text", "A."), ("text", "\n"), ("tool", None),
+          ("text", "\nB.")], "A.\n\nB."),
+        ([("text", "A"), ("text", ""), ("tool", None),
+          ("text", ""), ("text", "B")], "A\n\nB"),
+    ],
+)
+def test_response_parts_case_table(events, expected):
+    assert _render_parts(events) == expected
 
 
 # ---------------------------------------------------------------------------

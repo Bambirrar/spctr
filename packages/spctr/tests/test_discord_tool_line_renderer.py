@@ -352,3 +352,48 @@ async def test_message_length_limit_applies_to_progress():
         assert len(content) == 60
     tail = ("{pattern': 'test'}`\n\n" + text + "...")
     assert progress[0] == marker + tail[-(60 - len(marker)):]
+
+
+# ---------------------------------------------------------------------------
+# spctr-150 — tool interruptions separate paragraphs (r1-r6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r1_tool_interruption_separates_final_and_progress():
+    _, _, edits = await _drive(
+        [
+            AgentTextDelta(text="A."),
+            AgentToolStart(tool_id="t1", name="grep", input={"pattern": "test"}),
+            AgentTextDelta(text="B."),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0),
+        progress_after=3,
+    )
+    assert f"{GREP_START}\n\nA.\n\nB...." in edits
+    assert edits[-1] == "A.\n\nB."
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r3_many_deltas_without_tools_stay_byte_identical():
+    _, _, edits = await _drive(
+        [AgentTextDelta(text="A"), AgentTextDelta(text="B"),
+         AgentTextDelta(text="C"), AgentDone()],
+        DiscordConfig(edit_stream_interval=0.0),
+    )
+    assert edits[-1] == "ABC"
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r6_foreign_tool_events_add_no_break():
+    _, _, edits = await _drive(
+        [
+            AgentTextDelta(text="A"),
+            AgentToolStart(tool_id="t1", name="read", input={}, frame_id="foreign"),
+            AgentTextDelta(text=" and B"),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0),
+    )
+    assert edits[-1] == "A and B"
