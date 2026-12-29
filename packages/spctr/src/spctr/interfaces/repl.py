@@ -1107,15 +1107,8 @@ class REPLInterface:
         # silently (FR4).
         while self._queue and self._running:
             next_text = self._queue.pop(0)
-            # The drained message has no prompt_toolkit input row to preserve,
-            # so commit it through the same user-message style as a normal turn.
-            self.console.print(
-                Text.assemble(
-                    ("You: ", "bold"),
-                    (next_text, ""),
-                    style=None if _no_color() else USER_MSG_STYLE,
-                )
-            )
+            # Match current-main turn behavior: prompt_toolkit's submitted
+            # input row is the user message; do not add a separate You: echo.
             await self._run_turn(agent, next_text)
 
         if eof_requested:
