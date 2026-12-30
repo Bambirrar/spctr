@@ -80,12 +80,9 @@ class GenerateImageTool:
 
     name = "generate_image"
     description = (
-        "Generate an image from a natural-language intent describing what the "
-        "character wants to convey. The intent is not a literal SDXL prompt — "
-        "the tool compiles it with checkpoint-specific scaffolding, scenario "
-        "presets, and character consistency tokens. The negative prompt is "
-        "managed by the tool per checkpoint and is not set by the agent. "
-        "Returns the path to the generated image file."
+        "Generate an image from a natural-language intent — not a literal "
+        "SDXL prompt; the tool compiles it. The negative prompt is "
+        "tool-owned. Returns the image file path."
     )
     input_schema = {
         "type": "object",
