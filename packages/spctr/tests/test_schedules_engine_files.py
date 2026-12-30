@@ -833,7 +833,7 @@ class TestAC2Escapes:
         post, and the advance still happens.
         """
         h = Harness(tmp_path)
-        h.command_file("badpayload", PAST_DUE)
+        h.command_file("badpayload", f"next_run_at: \"{PAST_DUE}\"")
 
         with h.patch_row_once("badpayload", payload="{not json"):
             await h.poll_at(NOW)
@@ -852,7 +852,7 @@ class TestAC2Escapes:
         """AC2-r2 / FR 52: one failed occurrence produces at most one
         notice — the escape path must not double-post."""
         h = Harness(tmp_path)
-        h.command_file("badpayload", PAST_DUE)
+        h.command_file("badpayload", f"next_run_at: \"{PAST_DUE}\"")
 
         with h.patch_row_once("badpayload", payload="{not json"):
             await h.poll_at(NOW)
@@ -866,7 +866,7 @@ class TestAC2Escapes:
         unchanged (still records and advances as today).
         """
         h = Harness(tmp_path)
-        h.command_file("weird", PAST_DUE)
+        h.command_file("weird", f"next_run_at: \"{PAST_DUE}\"")
 
         with h.patch_row_once("weird", payload_type="rocket"):
             await h.poll_at(NOW)
@@ -1107,6 +1107,11 @@ class TestAC6Cooldown:
                                next_run_at=PAST_DUE)
 
         await h.poll_at(NOW)                      # occurrence 1: posts
+        # Occurrence 1 recorded in the file before the second poll.
+        first = (h.dir / "rep.md").read_text(encoding="utf-8")
+        assert "last_status: failed" in first
+        assert NOW.isoformat() in first
+
         await h.poll_at(NOW + timedelta(minutes=1))  # occurrence 2: suppressed
 
         notices = _failure_notices(h)
@@ -1115,6 +1120,7 @@ class TestAC6Cooldown:
         assert row.last_status == "failed"
         # Both occurrences recorded (last_run_at is the second one).
         assert row.last_run_at == NOW + timedelta(minutes=1)
+        assert "last_run_at" in (h.dir / "rep.md").read_text(encoding="utf-8")
 
     async def test_r2_reason_change_posts_immediately(self, tmp_path):
         """AC6-r2: a different {error} string while the cooldown is running
@@ -1195,11 +1201,20 @@ class TestAC7BestEffort:
 
     async def test_r1_send_raises_on_failure_notice(self, tmp_path, caplog):
         """AC7-r1: fake send raises on the failure notice — logged with
-        traceback; poll continues; schedule active and due next occurrence."""
+        traceback; poll continues; schedule active and due next occurrence.
+
+        The failure is an escaped payload (corrupt ``payload`` JSON, no
+        result object), so the notice can only come from the new FR 51/52
+        seam: the base engine posts nothing on that path, which keeps
+        this test red against the unimplemented base for the row's
+        reason.  (The reported-failure path already catches send
+        exceptions on the base, so it cannot prove FR 56.)
+        """
         h = Harness(tmp_path)
         h.failing_command_file("best", cron="* * * * *",
                                next_run_at=PAST_DUE)
-        h.command_file("sibling", cron="* * * * *")  # healthy sibling
+        h.command_file("sibling", f"next_run_at: \"{PAST_DUE}\"",
+                       cron="* * * * *")  # healthy sibling, due now
 
         attempts = 0
 
@@ -1213,8 +1228,11 @@ class TestAC7BestEffort:
 
         h.engine._send = failing_send
 
-        with caplog.at_level(logging.INFO):
-            await h.poll_at(NOW)
+        # Corrupt the payload at the store seam: json.loads raises inside
+        # _execute_untracked, before any result exists.
+        with h.patch_row_once("best", payload="{not json"):
+            with caplog.at_level(logging.INFO):
+                await h.poll_at(NOW)
 
         assert attempts == 1
         # Logged with a traceback (exc_info present).
@@ -1259,10 +1277,20 @@ class TestAC7LedgerSurvivesSuccess:
         row = h.store.get("flip")
         assert row.last_status == "ok"
 
-        # The ledger entry is retained: a new failure with a DIFFERENT
-        # reason posts immediately even though the cooldown is running.
-        _replace_line(path, "echo ok", "echo brandnew >&2; exit 1")
+        # The ledger entry survived the success: a failure with the SAME
+        # reason "boom" while the cooldown is still running is suppressed
+        # (an implementation that dropped the ledger on success would
+        # post here).
+        _replace_line(path, "echo ok", "echo boom >&2; exit 3")
         await h.poll_at(NOW + timedelta(minutes=3))
+        assert len(_failure_notices(h)) == 1
+        row = h.store.get("flip")
+        assert row.last_status == "failed"
+
+        # A new failure with a DIFFERENT reason posts immediately even
+        # though the cooldown is running.
+        _replace_line(path, "echo boom >&2", "echo brandnew >&2")
+        await h.poll_at(NOW + timedelta(minutes=4))
         notices = _failure_notices(h)
         assert len(notices) == 2
         assert "brandnew" in notices[1]
