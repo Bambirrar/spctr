@@ -13,8 +13,8 @@ import sys
 import tempfile
 import termios
 import time
+from datetime import UTC, datetime
 from pathlib import Path
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -22,14 +22,13 @@ import pyte
 import pytest
 from rich.console import Console
 from rich.live import Live as RealLive
-
 from spctr.config import SpctrConfig
 from spctr.events import (
     AgentDone,
     AgentHandoffStart,
+    AgentTextDelta,
     AgentThinkingDelta,
     AgentToolStart,
-    AgentTextDelta,
 )
 from spctr.interfaces import repl as repl_mod
 from spctr.interfaces.repl import REPLInterface
@@ -96,7 +95,7 @@ async def _held_turn(agent, interface, started: asyncio.Event):
 
 
 def test_default_template_renders_local_time_agent_and_whole_seconds(monkeypatch):
-    moment = datetime(2026, 12, 29, 14, 32, 5, tzinfo=timezone.utc)
+    moment = datetime(2026, 12, 29, 14, 32, 5, tzinfo=UTC)
     monkeypatch.setattr(repl_mod, "datetime", type("FixedDateTime", (datetime,), {
         "now": classmethod(lambda cls, tz=None: moment),
     }))
@@ -117,7 +116,7 @@ async def test_waiting_line_shows_sent_time_agent_and_elapsed(monkeypatch):
         await release.wait()
         yield AgentDone()
 
-    interface, sink = _interface(lambda: clock[0])
+    interface, _sink = _interface(lambda: clock[0])
     task = await _held_turn(_agent(stream, _config()), interface, started)
     clock[0] = 112.0
     await asyncio.sleep(0.35)
@@ -147,7 +146,7 @@ async def test_first_output_replaces_waiting_line(monkeypatch, first_event):
         yield first_event
         yield AgentDone()
 
-    interface, sink = _interface()
+    interface, _sink = _interface()
     task = await _held_turn(_agent(stream), interface, started)
     await asyncio.sleep(0.3)
     assert any("is working" in frame for frame in frames)
