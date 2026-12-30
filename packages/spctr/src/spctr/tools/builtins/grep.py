@@ -57,9 +57,9 @@ class GrepTool:
 
     name = "grep"
     description = (
-        "Search file contents for a pattern. Accepts a single file or a "
-        "directory (searched recursively). Supports regex or literal matching "
-        "and an optional glob to scope which files are searched."
+        "Search file contents for a pattern (regex or literal) in one file "
+        "or a directory tree, optionally scoped by a filename glob. Finds "
+        "where a name, string or error appears."
     )
     input_schema = {
         "type": "object",

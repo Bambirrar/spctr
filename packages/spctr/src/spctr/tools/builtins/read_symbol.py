@@ -320,13 +320,9 @@ class ReadSymbolTool:
 
     name = "read_symbol"
     description = (
-        "Read the full definition of a class or function from a Python or "
-        "GDScript source file. Returns the complete definition block "
-        "including all fields, "
-        "type annotations, and docstrings. Use this before constructing "
-        "instances or calling functions to see required parameters and field "
-        "defaults. Unlike grep (which returns individual matching lines), this "
-        "returns the entire definition so you can see the full structure."
+        "Read a class or function's full definition — signature, docstring, "
+        "body — from a Python or GDScript file. Use before constructing an "
+        "instance or calling it."
     )
     input_schema = {
         "type": "object",
