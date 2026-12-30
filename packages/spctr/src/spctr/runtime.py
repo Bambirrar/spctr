@@ -1023,6 +1023,7 @@ class Runtime:
             memory_store=self._memory_store,
             log_manager=self._session_logs if self._session_logs.enabled else None,
             skill_catalog_provider=self.skill_registry.catalog,
+            skill_content_provider=self.skill_registry.get_content,
         )
         self._sessions.add(session)
         # SessionStart hook (spc-1181, FR 4/FR 5): fire-and-forget. Guarded so

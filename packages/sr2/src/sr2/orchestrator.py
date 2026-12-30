@@ -692,6 +692,7 @@ class SR2:
         active_frame_provider: Callable[[str], str | None] | None = None,
         run_context_provider: Callable[[], dict[str, str] | None] | None = None,
         skill_catalog_provider: Callable[[], list[tuple[str, str]]] | None = None,
+        skill_content_provider: Callable[[str], str | None] | None = None,
         tool_source: "ToolSource | None" = None,
         on_turn_load: Callable[[LoadResult], None] | None = None,
     ) -> None:
@@ -738,6 +739,7 @@ class SR2:
             active_frame_provider=active_frame_provider,
             run_context_provider=run_context_provider,
             skill_catalog_provider=skill_catalog_provider,
+            skill_content_provider=skill_content_provider,
             tool_source=tool_source,
             continuity_consolidator=continuity_consolidator,
             continuity_store=continuity_store,

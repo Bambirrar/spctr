@@ -86,8 +86,12 @@ class TestAC32CreateAgentPayload:
                 type="agent",
                 instruction="Summarize the beads closed this week",
             )
-            assert "Schedule s1 set" in result
-            row = store.get("s1")
+            # spc-1172 (FR43, ruling 3): no label given, so the stem is the
+            # instruction's first words slugged — the whole instruction here,
+            # well past the first two words, and the command field an agent
+            # payload does not have is not consulted.
+            assert "Schedule summarize-the-beads-closed-this-week set" in result
+            row = store.get("summarize-the-beads-closed-this-week")
             assert row is not None
             assert row.payload_type == "agent"
             payload = json.loads(row.payload)
@@ -111,8 +115,8 @@ class TestAC32CreateAgentPayload:
                 instruction="Do the thing",
                 agent="edi",
             )
-            assert "Schedule s1 set" in result
-            row = store.get("s1")
+            assert "Schedule do-the-thing set" in result
+            row = store.get("do-the-thing")
             payload = json.loads(row.payload)
             assert payload["agent"] == "edi"
             assert payload["instruction"] == "Do the thing"
@@ -250,7 +254,7 @@ class TestAC33AgentFiresAndPosts:
             payload_type="agent",
             payload=_agent_payload(instruction="Summarize beads closed"),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -265,7 +269,7 @@ class TestAC33AgentFiresAndPosts:
         assert sent[0][0] == "100"  # dest_channel_id
         assert sent[0][1] == "Here is your summary of beads closed this week."
         # Schedule advanced
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.next_run_at > NOW
         assert row.last_status == "ok"
 
@@ -294,7 +298,7 @@ class TestAC33AgentFiresAndPosts:
             payload_type="agent",
             payload=_agent_payload(),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -331,7 +335,7 @@ class TestAC33AgentFiresAndPosts:
             payload_type="agent",
             payload=_agent_payload(),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -343,7 +347,7 @@ class TestAC33AgentFiresAndPosts:
 
         # Empty message posts nothing
         assert len(sent) == 0
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.last_status == "ok"
 
     @pytest.mark.asyncio
@@ -370,7 +374,7 @@ class TestAC33AgentFiresAndPosts:
             payload_type="agent",
             payload=_agent_payload(agent="edi", instruction="Run diagnostics"),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -389,6 +393,158 @@ class TestAC33AgentFiresAndPosts:
 # ---------------------------------------------------------------------------
 # AC34: Non-done status posts ⚠️ with status; schedule stays active
 # ---------------------------------------------------------------------------
+
+class TestPostFrom:
+    """spctr-149: optional line-start cut before the 2000-character split."""
+
+    @pytest.mark.asyncio
+    async def test_r1_posts_from_heading(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sent: list[str] = []
+
+        async def fake_send(row: Schedule, content: str) -> None:
+            sent.append(content)
+
+        async def fake_runner(*args, **kwargs) -> AgentResult:
+            return AgentResult(
+                status="done",
+                message="checks done. Final post:\n\n**Illium: Tuesday**\nbody",
+                exit_code=0, duration_s=1.0, log_path="",
+            )
+
+        sched = _make_schedule(
+            next_run_at=NOW - timedelta(seconds=1),
+            payload_type="agent", payload=_agent_payload(), post_from="**Illium:",
+        )
+        sid = store.create(sched)
+        engine = ScheduleEngine(
+            store, send=fake_send, poll_seconds=999, tz=UTC,
+            agent_name="test", clock=lambda: NOW, agent_runner=fake_runner,
+        )
+        await engine._poll_once()
+        assert sent == ["**Illium: Tuesday**\nbody"]
+        assert store.get(sid).post_from == "**Illium:"
+
+    @pytest.mark.asyncio
+    async def test_r2_cut_precedes_splitting(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sent: list[str] = []
+
+        async def fake_send(row: Schedule, content: str) -> None:
+            sent.append(content)
+
+        heading = "**Illium: Tuesday**"
+        body = "x" * 2100
+        message = "notes\n\n" + heading + "\n" + body
+        assert len(message) > 2000
+
+        async def fake_runner(*args, **kwargs) -> AgentResult:
+            return AgentResult(
+                status="done", message=message,
+                exit_code=0, duration_s=1.0, log_path="",
+            )
+
+        sched = _make_schedule(
+            next_run_at=NOW - timedelta(seconds=1),
+            payload_type="agent", payload=_agent_payload(), post_from="**Illium:",
+        )
+        store.create(sched)
+        engine = ScheduleEngine(
+            store, send=fake_send, poll_seconds=999, tz=UTC,
+            agent_name="test", clock=lambda: NOW, agent_runner=fake_runner,
+        )
+        await engine._poll_once()
+        assert sent[0].startswith(heading + "\n")
+        assert "".join(sent) == heading + "\n" + body
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("post_from", [None, ""])
+    async def test_r3_absent_or_empty_preserves_message(self, tmp_path, post_from):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sent: list[str] = []
+        message = "checks done. Final post:\n\n**Illium: Tuesday**\nbody"
+
+        async def fake_send(row: Schedule, content: str) -> None:
+            sent.append(content)
+
+        async def fake_runner(*args, **kwargs) -> AgentResult:
+            return AgentResult(
+                status="done", message=message,
+                exit_code=0, duration_s=1.0, log_path="",
+            )
+
+        kwargs = {} if post_from is None else {"post_from": post_from}
+        sched = _make_schedule(
+            next_run_at=NOW - timedelta(seconds=1),
+            payload_type="agent", payload=_agent_payload(), **kwargs,
+        )
+        store.create(sched)
+        engine = ScheduleEngine(
+            store, send=fake_send, poll_seconds=999, tz=UTC,
+            agent_name="test", clock=lambda: NOW, agent_runner=fake_runner,
+        )
+        await engine._poll_once()
+        assert sent == [message]
+
+    @pytest.mark.asyncio
+    async def test_r4_no_match_posts_all_and_warns_once(self, tmp_path, caplog):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sent: list[str] = []
+        message = "checks done.\nFinal post: all verified"
+
+        async def fake_send(row: Schedule, content: str) -> None:
+            sent.append(content)
+
+        async def fake_runner(*args, **kwargs) -> AgentResult:
+            return AgentResult(
+                status="done", message=message,
+                exit_code=0, duration_s=1.0, log_path="",
+            )
+
+        sched = _make_schedule(
+            next_run_at=NOW - timedelta(seconds=1), label="weekly-notes",
+            payload_type="agent", payload=_agent_payload(), post_from="**Illium:",
+        )
+        sid = store.create(sched)
+        engine = ScheduleEngine(
+            store, send=fake_send, poll_seconds=999, tz=UTC,
+            agent_name="test", clock=lambda: NOW, agent_runner=fake_runner,
+        )
+        with caplog.at_level("WARNING", logger="spctr.schedules.engine"):
+            await engine._poll_once()
+        assert sent == [message]
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert sid in warnings[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_r5_text_inside_line_does_not_match(self, tmp_path, caplog):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sent: list[str] = []
+        message = "notes mentioning **Illium: Tuesday**\nbody"
+
+        async def fake_send(row: Schedule, content: str) -> None:
+            sent.append(content)
+
+        async def fake_runner(*args, **kwargs) -> AgentResult:
+            return AgentResult(
+                status="done", message=message,
+                exit_code=0, duration_s=1.0, log_path="",
+            )
+
+        sched = _make_schedule(
+            next_run_at=NOW - timedelta(seconds=1),
+            payload_type="agent", payload=_agent_payload(), post_from="**Illium:",
+        )
+        store.create(sched)
+        engine = ScheduleEngine(
+            store, send=fake_send, poll_seconds=999, tz=UTC,
+            agent_name="test", clock=lambda: NOW, agent_runner=fake_runner,
+        )
+        with caplog.at_level("WARNING", logger="spctr.schedules.engine"):
+            await engine._poll_once()
+        assert sent == [message]
+
 
 class TestAC34AgentFailurePostsWarning:
     @pytest.mark.asyncio
@@ -414,7 +570,7 @@ class TestAC34AgentFailurePostsWarning:
             payload_type="agent",
             payload=_agent_payload(),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -430,7 +586,7 @@ class TestAC34AgentFailurePostsWarning:
         assert status in sent[0][1]
 
         # Schedule stays active with next_run advanced
-        row = store.get("s1")
+        row = store.get(sid)
         assert row.status == "active"
         assert row.next_run_at > NOW
         assert row.last_status == "failed"
@@ -455,7 +611,7 @@ class TestAC34AgentFailurePostsWarning:
             payload=_agent_payload(),
             label="weekly summary",
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -466,7 +622,7 @@ class TestAC34AgentFailurePostsWarning:
         await engine._poll_once()
 
         assert len(sent) == 1
-        assert "s1" in sent[0][1]
+        assert "weekly-summary" in sent[0][1]
         assert "weekly summary" in sent[0][1]
 
     @pytest.mark.asyncio
@@ -492,7 +648,7 @@ class TestAC34AgentFailurePostsWarning:
             payload_type="agent",
             payload=_agent_payload(),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -533,7 +689,7 @@ class TestAC35RunNowAgent:
             payload_type="agent",
             payload=_agent_payload(instruction="Do manual thing"),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -542,14 +698,14 @@ class TestAC35RunNowAgent:
             agent_runner=fake_runner,
         )
 
-        row = store.get("s1")
+        row = store.get(sid)
         await engine.execute_now(row)
 
         # Posted the result
         assert len(sent) == 1
         assert sent[0][1] == "Manual run result here"
         # Schedule advanced (next cron after now)
-        updated = store.get("s1")
+        updated = store.get(sid)
         assert updated.next_run_at > NOW
         assert updated.last_status == "ok"
 
@@ -572,7 +728,7 @@ class TestAC35RunNowAgent:
             payload_type="agent",
             payload=_agent_payload(),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -581,7 +737,7 @@ class TestAC35RunNowAgent:
             agent_runner=fake_runner,
         )
 
-        row = store.get("s1")
+        row = store.get(sid)
         await engine.execute_now(row)
 
         # Posted ⚠️ warning
@@ -589,7 +745,7 @@ class TestAC35RunNowAgent:
         assert "⚠️" in sent[0][1]
         assert "timeout" in sent[0][1]
         # Schedule stays active
-        updated = store.get("s1")
+        updated = store.get(sid)
         assert updated.status == "active"
         assert updated.next_run_at > NOW
 
@@ -613,7 +769,7 @@ class TestAC35RunNowAgent:
             payload_type="agent",
             payload=_agent_payload(),
         )
-        store.create(sched)
+        sid = store.create(sched)
 
         engine = ScheduleEngine(
             store, send=fake_send,
@@ -634,7 +790,7 @@ class TestAC35RunNowAgent:
             origin=ScheduleOrigin("miranda", "discord", "42", "<@42>", "100", "general")
         ))
         try:
-            result = await tool(action="run_now", id="s1")
+            result = await tool(action="run_now", id=sid)
             assert "executed" in result.lower()
         finally:
             schedule_turn_scope.set(None)

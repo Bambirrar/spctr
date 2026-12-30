@@ -139,6 +139,23 @@ Built-in tools to register. Each entry:
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
 | `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
+#### REPL message queue
+
+| Field | Default | Template values |
+|---|---|---|
+| `repl_queue_enabled` | `true` | Master switch for the REPL message queue. When `false`, mid-turn submissions reproduce the pre-queue behaviour exactly: nothing is captured, nothing is printed, no queue UI appears. |
+| `repl_queue_preview_len` | `60` | Maximum characters in each queue notice, status, and `/queue` list preview, including the trailing ellipsis. Newlines collapse to spaces before truncation. |
+| `repl_queue_notice` | `queued ({count}) — {preview}` | `{count}`, `{preview}` (truncated to `repl_queue_preview_len` chars, newlines collapsed). Printed when a message is captured mid-turn. |
+| `repl_queue_unavailable` | `busy — slash commands are unavailable until this turn ends` | No template values. Printed when a slash command is submitted mid-turn (FR6: commands are never queued). |
+| `repl_queue_status` | `queued: {count} · next: {preview}` | `{count}`, `{preview}` (of the oldest queued message). Shown at the prompt when the queue is non-empty; an empty queue renders nothing. |
+| `repl_queue_list_header` | `Queued messages ({count}):` | `{count}`. Header line of the `/queue` listing. |
+| `repl_queue_list_item` | `  {index}. {preview}` | `{index}` (1-based, FIFO order), `{preview}`. One row per queued message in `/queue`. |
+| `repl_queue_cleared` | `Queue cleared ({count} discarded).` | `{count}`. Confirmation printed by `/queue clear`. |
+| `repl_queue_empty` | `Queue is empty.` | No template values. Printed by `/queue` when nothing is queued. |
+| `repl_queue_disabled` | `Queue is disabled (repl_queue_enabled: false).` | No template values. Printed by `/queue` when the queue is switched off. |
+| `repl_queue_help` | `list queued messages (typed while a turn is active)` | No template values. Description shown after `/queue` in `/help`. |
+| `repl_queue_clear_help` | `discard all queued messages` | No template values. Description shown after `/queue clear` in `/help`. |
+
 ### `agent.mcp_servers` (list[McpServerConfig])
 
 External MCP (Model Context Protocol) servers to connect at startup. Tools from these servers are registered alongside built-in tools.
@@ -1065,7 +1082,12 @@ result to the destination channel.
 
 - **Status `done`:** posts the envelope's `message` field verbatim, split
   into chunks of at most 2000 characters (breaking at the last newline at
-  or before the limit). An empty message posts nothing.
+  or before the limit). An empty message posts nothing. The optional
+  `post_from: "<text>"` frontmatter key instead posts from the first line
+  that starts with `<text>`; the cut happens before the 2000-character
+  split. If no line starts with it, the whole message is posted and one
+  warning names the schedule. An absent or empty `post_from` leaves the
+  message unchanged. The value must be a string.
 - **Any other status** (`failed`, `needs-input`, `escalation`, `timeout`,
   `error`): posts one `⚠️` line naming the status. The schedule stays active.
 

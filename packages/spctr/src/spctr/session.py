@@ -156,6 +156,7 @@ class Session:
         memory_store: "MemoryStore | None" = None,
         log_manager: SessionLogManager | None = None,
         skill_catalog_provider: Callable[[], list[tuple[str, str]]] | None = None,
+        skill_content_provider: Callable[[str], str | None] | None = None,
     ) -> None:
         self.frame_id = frame_id
         self.config = config
@@ -231,6 +232,7 @@ class Session:
 
         self._run_context_provider = _run_context_provider
         self._skill_catalog_provider = skill_catalog_provider
+        self._skill_content_provider = skill_content_provider
         self.sr2 = self._build_sr2()
 
     def _build_sr2(self) -> SR2:
@@ -270,6 +272,7 @@ class Session:
             active_frame_provider=self._active_frame_provider,
             run_context_provider=self._run_context_provider,
             skill_catalog_provider=self._skill_catalog_provider,
+            skill_content_provider=self._skill_content_provider,
             provenance_store=self._provenance_store,
             memory_store=self._memory_store,
         )
