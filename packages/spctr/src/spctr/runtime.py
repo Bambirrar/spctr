@@ -522,6 +522,17 @@ class Runtime:
         self._rescan_skills_if_changed(config)
 
         previous = self.config
+        # Normalize before every comparison: the config stored at startup is
+        # already augmented, while a freshly resolved config is not.  This
+        # also updates an explicitly declared image transformer's caps.
+        if config.agent.image_read != previous.agent.image_read or (
+            config.active_model_config.vision
+            != previous.active_model_config.vision
+        ):
+            self._sync_image_read(config)
+        config = config.model_copy(
+            update={"pipeline": self._image_pipeline(config)}
+        )
 
         # Reminders (spc-139, FR6, spc-143): the same switch feeds the tool
         # AND the delivery loop, so a changed block re-runs the exact
@@ -593,7 +604,6 @@ class Runtime:
             config.active_model_config.vision != previous.active_model_config.vision
             or config.agent.image_read != previous.agent.image_read
         ):
-            self._sync_image_read(config)
             applied.append("agent.image_read")
 
         if config.agent.tools != previous.agent.tools:
@@ -631,7 +641,7 @@ class Runtime:
     def _sync_image_read(self, config: SpctrConfig) -> None:
         """Offer the image tool and its transformer only for vision models."""
         enabled = config.agent.image_read.enabled and config.active_model_config.vision
-        if enabled and "image_read" not in self.registry:
+        if enabled:
             from spctr.tools.builtins.image_read import ImageReadTool
 
             tool = ImageReadTool(
@@ -640,8 +650,12 @@ class Runtime:
                 workspace_root=self.workspace_root,
                 texts=config.agent.image_read,
             )
-            self.registry.register(tool.name, tool.description, tool.input_schema, tool.__call__)
-        elif not enabled:
+            # register overwrites by name: caps and model-facing text must
+            # be re-seated even when this tool was registered at startup.
+            self.registry.register(
+                tool.name, tool.description, tool.input_schema, tool.__call__
+            )
+        else:
             self.registry.unregister("image_read")
 
     def _image_pipeline(self, config: SpctrConfig):
@@ -658,14 +672,22 @@ class Runtime:
                 layers.append(layer)
                 continue
             transformers = list(layer.transformers or [])
-            if not any(item.type == "image_injection" for item in transformers):
+            transformer_config = {
+                "max_bytes": config.agent.image_read.max_bytes,
+                "max_count": config.agent.image_read.max_count,
+                "workspace_root": self.workspace_root,
+            }
+            image_transformers = [
+                item for item in transformers if item.type == "image_injection"
+            ]
+            if image_transformers:
+                # The Runtime-owned caps are authoritative on reload.  Keep
+                # any other explicitly configured transformer fields intact.
+                for item in image_transformers:
+                    item.config.update(transformer_config)
+            else:
                 from sr2.config.models import TransformerConfig
 
-                transformer_config = {
-                    "max_bytes": config.agent.image_read.max_bytes,
-                    "max_count": config.agent.image_read.max_count,
-                    "workspace_root": self.workspace_root,
-                }
                 transformers.append(
                     TransformerConfig(
                         type="image_injection",

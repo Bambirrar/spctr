@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -24,6 +25,7 @@ class FakeLLM:
     """Script a tool call once, then answer; retain every compiled request."""
 
     def __init__(self, paths: list[str]):
+        self.model = "test"
         self.paths = paths
         self.requests = []
         self.calls = 0
@@ -202,3 +204,33 @@ async def test_ac4_image_replays_in_later_turn_and_after_rebuild(tmp_path: Path)
     async for _ in rebuilt.stream_message("after rebuild"):
         pass
     assert image_parts(rebuilt_llm.requests[0]) == image_parts(llm.requests[1])
+
+
+@pytest.mark.asyncio
+async def test_runtime_wires_image_read_for_real_session(tmp_path: Path, monkeypatch):
+    from spctr.runtime import Runtime
+
+    image = tmp_path / "one.png"
+    image.write_bytes(PNG)
+    monkeypatch.setenv("SR2_WORKSPACE", str(tmp_path))
+    cfg = SpctrConfig(
+        agent=AgentConfig(name="vision-test", default_skills=False),
+        models={"default": ModelConfig(model="test", base_url="http://test", vision=True)},
+        pipeline={"layers": config(tmp_path).pipeline.layers[1:]},
+        provenance_store_path="",
+        memory_store_dsn="",
+    )
+    llm = FakeLLM([str(image)])
+    with patch("spctr.live_llm.LiteLLMCallable", return_value=llm):
+        runtime = Runtime(config=cfg)
+        session = runtime.new_session(frame_id="runtime-image")
+
+    events = [event async for event in session.stream_message("look")]
+
+    assert not any(isinstance(event, Exception) for event in events)
+    assert image_parts(llm.requests[1]) == [
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{ENCODED}"},
+        }
+    ]

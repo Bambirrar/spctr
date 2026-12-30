@@ -16,16 +16,6 @@ class ImageReadTool:
     """Validate workspace image paths for the image-injection transformer."""
 
     name = "image_read"
-    input_schema = {
-        "type": "object",
-        "properties": {
-            "paths": {
-                "type": "array",
-                "items": {"type": "string"},
-            },
-        },
-        "required": ["paths"],
-    }
 
     def __init__(
         self,
@@ -38,9 +28,17 @@ class ImageReadTool:
         self.max_count = max_count
         self.texts = texts or ImageReadConfig()
         self.description = self.texts.tool_description
-        self.input_schema["properties"]["paths"]["description"] = (
-            self.texts.paths_description
-        )
+        self.input_schema = {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": self.texts.paths_description,
+                },
+            },
+            "required": ["paths"],
+        }
         self.floor = WorkspaceFloor(workspace_root)
 
     async def __call__(self, paths: list[str]) -> str:

@@ -223,6 +223,119 @@ class TestRuntimeImageRead:
         assert "image_injection" in transformer_types(vision_runtime)
         assert "image_injection" not in transformer_types(plain_runtime)
 
+    @staticmethod
+    def _vision_config():
+        cfg = _make_config()
+        cfg.models["default"].vision = True
+        return cfg
+
+    @staticmethod
+    def _image_transformers(runtime):
+        return [
+            transformer
+            for layer in runtime.config.pipeline.layers
+            for transformer in (layer.transformers or [])
+            if transformer.type == "image_injection"
+        ]
+
+    def test_caps_only_reload_reseats_tool_transformer_and_session(self):
+        from spctr.runtime import Runtime
+
+        start = self._vision_config()
+        with patch("spctr.live_llm.LiteLLMCallable"), patch("spctr.session.SR2"):
+            runtime = Runtime(config=start)
+            session = runtime.new_session(frame_id="image-reload")
+
+        reloaded = start.model_copy(deep=True)
+        reloaded.agent.image_read.max_bytes = 12345
+        reloaded.agent.image_read.max_count = 2
+        reloaded.agent.image_read.tool_description = "new image tool text"
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            applied = runtime.apply_config(reloaded)
+
+        assert "agent.image_read" in applied
+        assert "pipeline" in applied
+        assert session._sr2_stale is True
+        transformers = self._image_transformers(runtime)
+        assert len(transformers) == 1
+        assert transformers[0].config["max_bytes"] == 12345
+        assert transformers[0].config["max_count"] == 2
+        tool = runtime.registry._tools["image_read"].fn.__self__
+        assert tool.max_bytes == 12345
+        assert tool.max_count == 2
+        assert tool.description == "new image tool text"
+
+    @pytest.mark.parametrize("flip", ["vision", "enabled"])
+    def test_reload_disable_removes_tool_and_transformer(self, flip):
+        from spctr.runtime import Runtime
+
+        start = self._vision_config()
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            runtime = Runtime(config=start)
+        reloaded = start.model_copy(deep=True)
+        if flip == "vision":
+            reloaded.models["default"].vision = False
+        else:
+            reloaded.agent.image_read.enabled = False
+
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            applied = runtime.apply_config(reloaded)
+
+        assert "agent.image_read" in applied
+        assert "pipeline" in applied
+        assert "image_read" not in runtime.registry
+        assert self._image_transformers(runtime) == []
+
+    def test_declared_transformer_receives_reloaded_caps(self):
+        from spctr.runtime import Runtime
+
+        start = self._vision_config()
+        from sr2.config.models import TransformerConfig
+
+        start.pipeline.layers[-1].transformers = [
+            TransformerConfig(
+                type="image_injection",
+                config={"max_bytes": 1, "max_count": 1, "custom": "keep"},
+            )
+        ]
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            runtime = Runtime(config=start)
+        reloaded = start.model_copy(deep=True)
+        reloaded.agent.image_read.max_bytes = 9876
+        reloaded.agent.image_read.max_count = 3
+
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            runtime.apply_config(reloaded)
+
+        transformers = self._image_transformers(runtime)
+        assert len(transformers) == 1
+        assert transformers[0].config == {
+            "max_bytes": 9876,
+            "max_count": 3,
+            "workspace_root": runtime.workspace_root,
+            "custom": "keep",
+        }
+
+    def test_unrelated_reload_preserves_image_wiring_and_caps(self):
+        from spctr.runtime import Runtime
+
+        start = self._vision_config()
+        start.agent.image_read.max_bytes = 54321
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            runtime = Runtime(config=start)
+        reloaded = start.model_copy(deep=True)
+        reloaded.agent.tool_limit_notice = "unrelated reload"
+
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            runtime.apply_config(reloaded)
+
+        transformers = self._image_transformers(runtime)
+        assert len(transformers) == 1
+        assert transformers[0].config["max_bytes"] == 54321
+        tool = runtime.registry._tools["image_read"].fn.__self__
+        assert tool.max_bytes == 54321
+        assert tool.max_count == start.agent.image_read.max_count
+
 
 # ---------------------------------------------------------------------------
 # C. Runtime.new_session()
