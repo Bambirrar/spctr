@@ -242,12 +242,17 @@ class ScheduleEngine:
                 continue
             try:
                 await self._execute(sched, now)
-            except Exception:
+            except Exception as exc:
                 # FR29: a payload failure never stops the engine.
                 logger.exception(
                     "schedule catch-up error: agent=%s id=%s",
                     self._name, sched.id,
                 )
+                # FR 51/52: the payload raised before a result exists, so
+                # no result handler posted anything — one failure notice
+                # here, exactly once per occurrence, before the advance.
+                error = f"{type(exc).__name__}: {exc}"[:200]
+                await self._post_failure_notice(sched, error)
                 try:
                     spec = parse_cron(sched.cron)
                     next_run = spec.next_after(now, self._timezone)
@@ -554,7 +559,15 @@ class ScheduleEngine:
         """
         label_part = f" ({sched.label})" if sched.label else ""
         error = error_line[:200]
-        if getattr(sched, "on_failure", self._on_failure) == "silent":
+        # FR 54: a row whose on_failure equals the dataclass default
+        # ("notify") may carry no explicit file key — the store
+        # materializes the default — so it inherits the engine policy.
+        # An explicit "silent" file key always wins over the engine.
+        row_policy = getattr(sched, "on_failure", "notify")
+        policy = (
+            self._on_failure if row_policy == "notify" else row_policy
+        )
+        if policy == "silent":
             logger.warning(
                 "schedule failure (silent): agent=%s id=%s error=%s",
                 self._name, sched.id, error,
@@ -604,22 +617,36 @@ class ScheduleEngine:
         except Exception:
             next_run = now + timedelta(hours=1)
 
-        payload = json.loads(sched.payload)
-
         result = None
-        if sched.payload_type == "command":
-            result = await self._run_command_payload(payload, sched)
-            await self._handle_command_result(sched, result)
-            status = "ok" if result.success else "failed"
-            error = None if result.success else result.error_line
-        elif sched.payload_type == "agent":
-            result = await self._run_agent_payload(payload, sched)
-            await self._handle_agent_result(sched, result)
-            status = "ok" if result.success else "failed"
-            error = None if result.success else result.error_line
-        else:
-            status = "ok"
-            error = None
+        try:
+            payload = json.loads(sched.payload)
+            if sched.payload_type == "command":
+                result = await self._run_command_payload(payload, sched)
+                await self._handle_command_result(sched, result)
+                status = "ok" if result.success else "failed"
+                error = None if result.success else result.error_line
+            elif sched.payload_type == "agent":
+                result = await self._run_agent_payload(payload, sched)
+                await self._handle_agent_result(sched, result)
+                status = "ok" if result.success else "failed"
+                error = None if result.success else result.error_line
+            else:
+                # FR 51: an unknown payload type is a failed occurrence,
+                # not status 'ok' — one failure notice through the seam,
+                # recorded and advanced as failed.
+                raise ValueError(f"unknown payload type {sched.payload_type!r}")
+        except Exception as exc:
+            # FR 51/52: the payload raised before a result exists, so no
+            # result handler posted anything — one failure notice here,
+            # exactly once per occurrence; the record and advance still
+            # happen below with last_status='failed'.
+            error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.exception(
+                "schedule manual run error: agent=%s id=%s",
+                self._name, sched.id,
+            )
+            await self._post_failure_notice(sched, error)
+            status = "failed"
 
         await self._schedule_store.advance_after_run_async(
             sched.id, next_run, now, status, error

@@ -314,6 +314,15 @@ class SchedulesConfig(BaseModel):
     failure_notice_cooldown_seconds: float = Field(default=3600.0, ge=0)
     texts: ScheduleTextsConfig = Field(default_factory=ScheduleTextsConfig)
 
+    @field_validator("on_failure")
+    @classmethod
+    def _on_failure_is_known(cls, value: str) -> str:
+        # FR 54: an unknown engine-level policy fails config load rather
+        # than being coerced; the per-file FR40 validation is unchanged.
+        if value not in ("notify", "silent"):
+            raise ValueError(f"unknown on_failure {value!r}")
+        return value
+
     def resolved_store_path(self, agent_name: str) -> str:
         """Store path with ``{agent}`` substituted, then expanded."""
         if self.store_path:
