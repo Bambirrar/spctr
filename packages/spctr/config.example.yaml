@@ -87,6 +87,8 @@ agent:
     #   config:
     #     max_line_length: 500        # truncate a matching line longer than this
     #     max_matches: 100            # stop emitting after this many matching lines
+    #     max_file_bytes: 20000000    # skip a file larger than this and name it in the result
+    #     max_seconds: 120            # stop a longer search with partial results
     #     # ignore_dirs: [venv, tmp]  # optional; merged with the built-in defaults
 
     # - name: glob

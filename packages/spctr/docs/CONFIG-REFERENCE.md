@@ -116,7 +116,7 @@ Built-in tools to register. Each entry:
 | `file_read` | `spctr.tools.builtins.file_read.FileReadTool` | `max_bytes` (int, default: 1000000) |
 | `file_write` | `spctr.tools.builtins.file_write.FileWriteTool` | none |
 | `edit` | `spctr.tools.builtins.edit.EditTool` | none |
-| `grep` | `spctr.tools.builtins.grep.GrepTool` | `max_line_length` (int, default: 500), `max_matches` (int, default: 100), `ignore_dirs` (set[str], optional, merged with built-in defaults) |
+| `grep` | `spctr.tools.builtins.grep.GrepTool` | `max_line_length` (int, default: 500), `max_matches` (int, default: 100), `max_file_bytes` (int, default: 20000000; a larger file is skipped and named in the result), `max_seconds` (float, default: 120; a longer search stops with partial results and says so), `ignore_dirs` (set[str], optional, merged with built-in defaults) |
 | `glob` | `spctr.tools.builtins.glob.GlobTool` | `max_results` (int, default: 1000) |
 | `web_search` | `spctr.tools.builtins.web_search.WebSearchTool` | `base_url` (str, required — SearXNG URL), `max_results` (int, default: 5) |
 | `code_exec` | `spctr.tools.builtins.code_exec.CodeExecTool` | `timeout` (int, default: 10) |
