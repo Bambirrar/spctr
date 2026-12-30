@@ -32,6 +32,11 @@ from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.tool_call_text import detect_tool_call_text
 
 from spctr.config import SpctrConfig
+from spctr.pipeline.image_injection import SpctrSR2
+
+# The construction seam pre-existing tests patch; keep the original name.
+SR2 = SpctrSR2
+
 from spctr.core import RunContext, TurnResult
 from spctr.hooks import HOOK_TIMEOUT_S, run_hooks
 from spctr.events import (

@@ -44,6 +44,32 @@ SR2 restores the conversation for each session ID from the provenance store, inc
 
 Zulip restores each topic under the original per-agent ID. When that ID has no archive entries, it imports the platform backlog. The REPL and TUI `/load` commands import a transcript into a fresh conversation through `SR2.import_history`. REPL takeover switches to an existing session ID.
 
+### `agent.image_read`
+
+Workspace image reading for vision models (spctr-65). When `enabled` is true
+and the active `ModelConfig.vision` is true, the Runtime registers `image_read`
+and adds the `image_injection` transformer to the messages layer holding the
+`session` resolver. Non-vision agents are not offered the tool schema. The tool
+accepts `paths: list[str]`, enforces the workspace floor, and returns image
+content as `image_url` parts in the next model request and later turns.
+
+| Field | Default | Behavior |
+|-------|---------|----------|
+| `agent.image_read.enabled` | `true` | Master switch for the tool and transformer; also requires active-model vision |
+| `agent.image_read.max_bytes` | `1000000` | Maximum bytes in one image; larger files produce a tool error naming the byte cap |
+| `agent.image_read.max_count` | `4` | Maximum paths in one call; larger calls produce a tool error naming the count cap |
+| `agent.image_read.tool_description` | `Bring workspace image files into this turn as image content.` | Advertised tool description |
+| `agent.image_read.paths_description` | `Absolute or workspace-relative image paths.` | Advertised `paths` schema description |
+| `agent.image_read.not_image_error` | `Not an image: {path}` | Tool error for non-image content |
+| `agent.image_read.missing_error` | `No such image file: {path}` | Tool error for a missing file |
+| `agent.image_read.paths_error` | `Image paths must be a list of strings.` | Tool error for malformed input |
+| `agent.image_read.too_large_error` | `Image too large: {path} is {size} bytes (byte cap: {max_bytes})` | Tool error for an oversized file |
+| `agent.image_read.too_many_error` | `Too many images: count cap is {max_count}` | Tool error for too many paths |
+
+To use a different transformer subscription or execution limit, declare
+`image_injection` explicitly under `pipeline.layers[].transformers`; its
+`config` accepts `max_bytes`, `max_count`, `enabled`, and `workspace_root`.
+
 ### Resuming a Zulip topic from the REPL
 
 A Zulip topic is archived under a session key of the form
@@ -1198,6 +1224,7 @@ not just the agent file.
 | `agent.skills`, `agent.skills_dirs` | Skill registry rebuilt. Also rebuilt when the skill *files* inside `agent.skills_dirs` change on disk — adding, editing, or removing a skill needs no config edit at all; it is picked up on the next message (spc-110). |
 | `agent.tool_result_max_bytes` | New truncation limit |
 | `agent.tool_limit_notice` | New notice text when the tool loop reaches its iteration limit |
+| `agent.image_read` | Image tool registration and transformer limits; a vision-model switch also rebuilds sessions on their next turn |
 | `discord.*` except `token` | Channel filters, threading, streaming, embeds |
 | `zulip.channels`, `zulip.users`, `zulip.mention_only`, `zulip.topic_owner_routing`, `zulip.channel_areas` | Which channels and users are admitted, whether a new topic needs a mention, whether one owner bot answers per topic, and the area each channel routes to, from the next message |
 

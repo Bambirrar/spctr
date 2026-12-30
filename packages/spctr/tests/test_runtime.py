@@ -191,6 +191,39 @@ class TestRuntimeInitialize:
         await runtime.initialize()  # must not raise
 
 
+class TestRuntimeImageRead:
+    def test_image_read_registered_only_for_vision(self):
+        from spctr.runtime import Runtime
+
+        vision_cfg = _make_config()
+        vision_cfg.models["default"].vision = True
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            vision_runtime = Runtime(config=vision_cfg)
+            plain_runtime = Runtime(config=_make_config())
+
+        assert "image_read" in vision_runtime.registry
+        assert "image_read" not in plain_runtime.registry
+
+    def test_image_read_transformer_only_for_vision(self):
+        from spctr.runtime import Runtime
+
+        vision_cfg = _make_config()
+        vision_cfg.models["default"].vision = True
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            vision_runtime = Runtime(config=vision_cfg)
+            plain_runtime = Runtime(config=_make_config())
+
+        def transformer_types(runtime):
+            return [
+                transformer.type
+                for layer in runtime.config.pipeline.layers
+                for transformer in (layer.transformers or [])
+            ]
+
+        assert "image_injection" in transformer_types(vision_runtime)
+        assert "image_injection" not in transformer_types(plain_runtime)
+
+
 # ---------------------------------------------------------------------------
 # C. Runtime.new_session()
 # ---------------------------------------------------------------------------

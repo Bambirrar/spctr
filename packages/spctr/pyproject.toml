@@ -38,6 +38,7 @@ self_identity = "spctr.pipeline.self_identity_resolver:SelfIdentityResolver"
 
 [project.entry-points."sr2.transformers"]
 step_compaction = "spctr.planning.transformer:StepCompactionTransformer"
+image_injection = "spctr.pipeline.image_injection:ImageInjectionTransformer"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15.0"]

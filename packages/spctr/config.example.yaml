@@ -12,6 +12,22 @@ agent:
   resume:
     restore_failed_notice: "Earlier context for this conversation could not be restored."
 
+  # Workspace images for vision models (spctr-65). The Runtime registers the
+  # image_read tool and enables the image_injection pipeline transformer only
+  # when enabled is true and the active model has vision: true. The transformer
+  # itself is configured through pipeline.layers[].transformers as usual.
+  # image_read:
+  #   enabled: true
+  #   max_bytes: 1000000    # refuse an image larger than this
+  #   max_count: 4          # refuse more paths in one image_read call
+  #   tool_description: "Bring workspace image files into this turn as image content."
+  #   paths_description: "Absolute or workspace-relative image paths."
+  #   not_image_error: "Not an image: {path}"
+  #   missing_error: "No such image file: {path}"
+  #   paths_error: "Image paths must be a list of strings."
+  #   too_large_error: "Image too large: {path} is {size} bytes (byte cap: {max_bytes})"
+  #   too_many_error: "Too many images: count cap is {max_count}"
+
   # Recurring scheduled jobs: one switch enables BOTH the schedule tool
   # and the schedule engine. timezone (IANA) is required when enabled;
   # cron is interpreted in it. See docs/CONFIG-REFERENCE.md § Schedules.

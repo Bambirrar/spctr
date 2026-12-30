@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -123,6 +124,10 @@ class Runtime:
         # can tell a tool this config dropped from one an MCP server supplied.
         self._config_tool_names: set[str] = set()
         self._register_config_tools(config, strict=True)
+        self._sync_image_read(config)
+        config = self.config = config.model_copy(
+            update={"pipeline": self._image_pipeline(config)}
+        )
 
         # Auto-inject complete_step when a plan resolver is configured.
         # complete_step + plan resolver are one feature unit: if the pipeline
@@ -584,6 +589,12 @@ class Runtime:
         # already open, which is the whole point of the indirection.
         if self.llm.retarget(config.active_model_config):
             applied.append("models")
+        if (
+            config.active_model_config.vision != previous.active_model_config.vision
+            or config.agent.image_read != previous.agent.image_read
+        ):
+            self._sync_image_read(config)
+            applied.append("agent.image_read")
 
         if config.agent.tools != previous.agent.tools:
             self._register_config_tools(config, strict=False)
@@ -616,6 +627,54 @@ class Runtime:
         if applied:
             logger.info("Applied config reload: %s", ", ".join(applied))
         return applied
+
+    def _sync_image_read(self, config: SpctrConfig) -> None:
+        """Offer the image tool and its transformer only for vision models."""
+        enabled = config.agent.image_read.enabled and config.active_model_config.vision
+        if enabled and "image_read" not in self.registry:
+            from spctr.tools.builtins.image_read import ImageReadTool
+
+            tool = ImageReadTool(
+                max_bytes=config.agent.image_read.max_bytes,
+                max_count=config.agent.image_read.max_count,
+                workspace_root=self.workspace_root,
+                texts=config.agent.image_read,
+            )
+            self.registry.register(tool.name, tool.description, tool.input_schema, tool.__call__)
+        elif not enabled:
+            self.registry.unregister("image_read")
+
+    def _image_pipeline(self, config: SpctrConfig):
+        """Enable image injection on the session-backed messages layer."""
+        if not (
+            config.agent.image_read.enabled and config.active_model_config.vision
+        ):
+            return config.pipeline
+        layers = []
+        for layer in config.pipeline.layers:
+            if layer.target != "messages" or not any(
+                resolver.type == "session" for resolver in layer.resolvers
+            ):
+                layers.append(layer)
+                continue
+            transformers = list(layer.transformers or [])
+            if not any(item.type == "image_injection" for item in transformers):
+                from sr2.config.models import TransformerConfig
+
+                transformer_config = {
+                    "max_bytes": config.agent.image_read.max_bytes,
+                    "max_count": config.agent.image_read.max_count,
+                    "workspace_root": self.workspace_root,
+                }
+                transformers.append(
+                    TransformerConfig(
+                        type="image_injection",
+                        max_executions=sys.maxsize,
+                        config=transformer_config,
+                    )
+                )
+            layers.append(layer.model_copy(update={"transformers": transformers}))
+        return config.pipeline.model_copy(update={"layers": layers})
 
     def _register_config_tools(self, config: SpctrConfig, strict: bool) -> None:
         """(Re)register the tools declared in ``agent.tools``.
