@@ -84,8 +84,16 @@ class ScheduleEngine:
         invalid_notice_channel_id: Fallback channel for an invalid-file
             notice whose file carries no destination (``schedules.
             invalid_notice_channel_id``); empty means log only.
-        texts: ``agent.schedules.texts``; the invalid-file notice text
-            lives there per the YAML-parameter mandate.
+        on_failure: Default failure-notice policy for schedules whose
+            file carries no ``on_failure`` key — ``notify`` (default) or
+            ``silent`` (FR 54).
+        failure_notice_cooldown_seconds: Per-schedule cooldown for the
+            failure notice (FR 55): a repeated failure carrying the same
+            one-line error inside the cooldown is suppressed; 0 disables
+            the cooldown. The ledger lives in engine memory only, never
+            in the schedule file.
+        texts: ``agent.schedules.texts``; the failure and invalid-file
+            notice texts live there per the YAML-parameter mandate.
     """
 
     def __init__(
@@ -103,11 +111,15 @@ class ScheduleEngine:
         agent_runner: Callable | None = None,
         on_runs_changed: Callable[[int], None] | None = None,
         invalid_notice_channel_id: str = "",
+        on_failure: str = "notify",
+        failure_notice_cooldown_seconds: float = 3600.0,
         texts: ScheduleTextsConfig | None = None,
     ) -> None:
         self._schedule_store = store
         self._send = send
         self._invalid_notice_channel_id = invalid_notice_channel_id
+        self._on_failure = on_failure
+        self._failure_notice_cooldown_seconds = failure_notice_cooldown_seconds
         if texts is None:
             # Deferred: spctr.config imports the interfaces, which import
             # this module (same reason as schedule_tool._default_texts).
@@ -132,6 +144,12 @@ class ScheduleEngine:
         self._seen: dict[str, tuple[str, str]] = {}
         # FR40: (filename, content hash) pairs already logged at ERROR.
         self._invalid_logged: set[tuple[str, str]] = set()
+        # FR 55: per-schedule failure-notice ledger, in engine memory
+        # only (never the schedule file): id -> (last notified error
+        # line, last notified-at datetime). A success does not clear it,
+        # so a later failure with the same reason stays suppressed while
+        # the cooldown runs.
+        self._failure_notice_ledger: dict[str, tuple[str, datetime]] = {}
 
     def _now(self) -> datetime:
         return self._now_fn()
@@ -385,6 +403,11 @@ class ScheduleEngine:
                     "schedule execution error: agent=%s id=%s",
                     self._name, sched.id,
                 )
+                error = f"{type(exc).__name__}: {exc}"[:200]
+                # FR 51/52: the payload raised before a result exists, so
+                # no result handler posted anything — one failure notice
+                # here, exactly once per occurrence.
+                await self._post_failure_notice(sched, error)
                 # Still advance so it doesn't fire in a loop
                 try:
                     spec = parse_cron(sched.cron)
@@ -392,7 +415,7 @@ class ScheduleEngine:
                 except Exception:
                     next_run = now + timedelta(hours=1)
                 await self._schedule_store.advance_after_run_async(
-                    sched.id, next_run, now, "failed", str(exc)[:200]
+                    sched.id, next_run, now, "failed", error
                 )
 
     async def _execute(self, sched: Schedule, fire_time: datetime) -> None:
@@ -417,6 +440,11 @@ class ScheduleEngine:
         elif sched.payload_type == "agent":
             result = await self._run_agent_payload(payload, sched)
             await self._handle_agent_result(sched, result)
+        else:
+            # FR 51: an unknown payload type raises before a result
+            # exists; the escape notice comes from _poll_once's outer
+            # except path, which still records and advances.
+            raise ValueError(f"unknown payload type {sched.payload_type!r}")
 
         success = result is None or result.success
         await self._schedule_store.advance_after_run_async(
@@ -449,18 +477,10 @@ class ScheduleEngine:
         )
 
     async def _handle_command_result(self, sched: Schedule, result: CommandResult) -> None:
-        """Post failure to the destination channel (FR26)."""
+        """Post failure to the destination channel (FR26, FR 50–56)."""
         if result.success:
             return
-        label_part = f" ({sched.label})" if sched.label else ""
-        message = f"⚠️ Schedule {sched.id}{label_part} failed: {result.error_line}"
-        try:
-            await self._send(sched, message)
-        except Exception:
-            logger.exception(
-                "schedule failure post error: agent=%s id=%s",
-                self._name, sched.id,
-            )
+        await self._post_failure_notice(sched, result.error_line)
 
     async def _run_agent_payload(self, payload: dict, sched: Schedule) -> AgentResult:
         """Execute an agent payload via the dispatch CLI (spc-187, FR27)."""
@@ -509,14 +529,63 @@ class ScheduleEngine:
                     )
                     break
         else:
-            message = f"⚠️ Schedule {sched.id}{label_part} failed: {result.error_line}"
-            try:
-                await self._send(sched, message)
-            except Exception:
-                logger.exception(
-                    "schedule failure post error: agent=%s id=%s",
-                    self._name, sched.id,
-                )
+            await self._post_failure_notice(sched, result.error_line)
+
+    async def _post_failure_notice(self, sched: Schedule, error_line: str) -> None:
+        """Post (or suppress) the failure notice for one failed occurrence.
+
+        FR 50–56: the text is ``texts.failure_notice_format`` with
+        ``{id}``, ``{label}`` (`` (label)`` when the schedule has one,
+        else empty), ``{error}`` (the one-line error, capped at 200
+        characters) and ``{store}`` (the resolved store directory).
+        ``on_failure: silent`` (the schedule's file key, else the
+        engine-level default) records and logs at WARNING but posts
+        nothing. ``notify`` posts at most once per error line per
+        ``failure_notice_cooldown_seconds``; a changed reason posts
+        immediately, and the ledger lives in engine memory only — a
+        success does not clear it. A failed post is logged with a
+        traceback and never stops the poll (FR 56).
+
+        Only the default and any ⚠️-prefixed template is recognised as a
+        failure notice by the cooldown and policy tests; a custom format
+        without the prefix still posts verbatim (FR 53), and the escape
+        path in ``_poll_once`` relies on this helper alone so the two
+        paths never double-post.
+        """
+        label_part = f" ({sched.label})" if sched.label else ""
+        error = error_line[:200]
+        if getattr(sched, "on_failure", self._on_failure) == "silent":
+            logger.warning(
+                "schedule failure (silent): agent=%s id=%s error=%s",
+                self._name, sched.id, error,
+            )
+            return
+        now = self._now()
+        previous = self._failure_notice_ledger.get(sched.id)
+        if (
+            previous is not None
+            and previous[0] == error
+            and (now - previous[1]).total_seconds()
+            < self._failure_notice_cooldown_seconds
+        ):
+            return
+        message = self._texts.failure_notice_format.format(
+            id=sched.id,
+            label=label_part,
+            error=error,
+            store=self._schedule_store._dir,
+        )
+        # FR 53: a custom failure_notice_format replaces the default
+        # form verbatim, prefix or not — the posted text is exactly the
+        # rendered template.
+        try:
+            await self._send(sched, message)
+        except Exception:
+            logger.exception(
+                "schedule failure post error: agent=%s id=%s",
+                self._name, sched.id,
+            )
+        self._failure_notice_ledger[sched.id] = (error, now)
 
     async def execute_now(self, sched: Schedule) -> None:
         """Run a schedule immediately (FR33: run_now).
@@ -601,6 +670,10 @@ def start_platform_engine(
         agent_timeout=schedules.agent_timeout,
         platform=platform,
         invalid_notice_channel_id=getattr(schedules, "invalid_notice_channel_id", ""),
+        on_failure=getattr(schedules, "on_failure", "notify"),
+        failure_notice_cooldown_seconds=getattr(
+            schedules, "failure_notice_cooldown_seconds", 3600.0
+        ),
         texts=getattr(schedules, "texts", None),
     )
     tool = getattr(schedules, "tool", None)

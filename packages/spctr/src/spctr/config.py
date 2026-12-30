@@ -195,6 +195,7 @@ class ScheduleTextsConfig(BaseModel):
         cancelled_message           {id}
         executed_message            {id}
         invalid_file_notice         {filename} {reason}
+        failure_notice_format       {id} {label} {error} {store}
     """
 
     # --- Tool schema (model-facing) --------------------------------------
@@ -226,6 +227,13 @@ class ScheduleTextsConfig(BaseModel):
     executed_message: str = "Schedule {id} executed. Next run remains as scheduled."
     invalid_file_notice: str = (
         "⚠️ Schedule file {filename} is invalid and will not run: {reason}"
+    )
+    # FR 53: failure-notice template. ``{label}`` renders as `` (label)``
+    # when the schedule has one and ``""`` otherwise; ``{error}`` is the
+    # one-line error summary capped at 200 characters; ``{store}`` is the
+    # resolved schedule-store directory.
+    failure_notice_format: str = (
+        "⚠️ Schedule {id}{label} failed: {error} (store: {store})"
     )
 
     # --- Errors and refusals ----------------------------------------------
@@ -283,6 +291,12 @@ class SchedulesConfig(BaseModel):
             invalid-file notice when the file carries no usable
             destination (platform-native channel ID); empty means log
             only.
+        on_failure: Default failure-notice policy for schedules without
+            their own ``on_failure`` file key — ``notify`` (default) or
+            ``silent``.
+        failure_notice_cooldown_seconds: Per-schedule cooldown for the
+            failure notice; a repeated failure with the same error line
+            inside the cooldown is suppressed (0 disables it).
         texts: Every model-/user-facing string of the ``schedule`` tool
             (spc-1097, YAML-parameter mandate); defaults are the
             spec-pinned strings. See :class:`ScheduleTextsConfig`.
@@ -296,6 +310,8 @@ class SchedulesConfig(BaseModel):
     agent_timeout_seconds: float = Field(default=600.0, gt=0)
     zulip_topic: str = "schedules"
     invalid_notice_channel_id: str = ""
+    on_failure: str = "notify"
+    failure_notice_cooldown_seconds: float = Field(default=3600.0, ge=0)
     texts: ScheduleTextsConfig = Field(default_factory=ScheduleTextsConfig)
 
     def resolved_store_path(self, agent_name: str) -> str:

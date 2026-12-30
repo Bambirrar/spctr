@@ -436,6 +436,8 @@ class Runtime:
             command_timeout=block.command_timeout_seconds,
             agent_timeout=block.agent_timeout_seconds,
             invalid_notice_channel_id=block.invalid_notice_channel_id,
+            on_failure=block.on_failure,
+            failure_notice_cooldown_seconds=block.failure_notice_cooldown_seconds,
             texts=block.texts,
         )
         self._schedules_seq += 1

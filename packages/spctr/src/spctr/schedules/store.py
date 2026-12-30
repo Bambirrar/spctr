@@ -87,6 +87,7 @@ USER_KEYS = (
     "command",
     "cwd",
     "on_miss",
+    "on_failure",
     "channel",
     "topic",
     "post_from",
@@ -130,6 +131,9 @@ class Schedule:
     # Optional agent-payload heading: post from the first line starting
     # with this text; empty preserves the message verbatim.
     post_from: str = ""
+    # FR 54: failure-notice policy for a failed occurrence — ``notify``
+    # (default) posts, ``silent`` records and logs but posts nothing.
+    on_failure: str = "notify"
 
 
 class Destination(Protocol):
@@ -526,6 +530,9 @@ class ScheduleStore:
         on_miss = data.get("on_miss", "run_late")
         if on_miss not in ("run_late", "skip"):
             return None, f"unknown on_miss {on_miss!r}", None
+        on_failure = data.get("on_failure", "notify")
+        if on_failure not in ("notify", "silent"):
+            return None, f"unknown on_failure {on_failure!r}", None
         enabled = data.get("enabled", True)
         if not isinstance(enabled, bool):
             return None, f"unknown enabled {enabled!r}", None
@@ -568,6 +575,7 @@ class ScheduleStore:
             payload_type=str(payload_type),
             payload=_payload_json(payload_type, data, doc["body"], self._agent),
             on_miss=str(on_miss),
+            on_failure=str(on_failure),
             next_run_at=next_run_at,
             last_run_at=last_run_at,
             created_at=created_at or next_run_at,
@@ -609,6 +617,10 @@ class ScheduleStore:
             type=row.payload_type,
             on_miss=row.on_miss,
         )
+        if row.on_failure != "notify":
+            # FR 54: the key renders only when it differs from the
+            # default, so a file without it round-trips unchanged.
+            values["on_failure"] = row.on_failure
         if row.dest_channel_id:
             # FR37/FR38: tool-created files write the resolved ID string
             # as ``channel``; a channel *name* is never persisted (the
