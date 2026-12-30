@@ -819,3 +819,61 @@ class TestAgentResult:
     def test_error_line_contains_status(self):
         r = AgentResult(status="escalation", message="", exit_code=3, duration_s=5.0, log_path="")
         assert "escalation" in r.error_line
+
+
+# ---------------------------------------------------------------------------
+# spc-1199 — agent.schedules config keys (FR 54/55, AC4/AC5/AC6)
+# ---------------------------------------------------------------------------
+
+class TestFailureNoticeConfig:
+    """The new agent.schedules keys: on_failure, cooldown, and the
+    texts.failure_notice_format template field."""
+
+    def test_schedules_config_defaults(self):
+        from spctr.config import SchedulesConfig
+        cfg = SchedulesConfig()
+        assert cfg.on_failure == "notify"
+        assert cfg.failure_notice_cooldown_seconds == 3600.0
+
+    def test_schedules_config_yaml_override(self):
+        from spctr.config import SchedulesConfig
+        cfg = SchedulesConfig(**{
+            "on_failure": "silent",
+            "failure_notice_cooldown_seconds": 0,
+        })
+        assert cfg.on_failure == "silent"
+        assert cfg.failure_notice_cooldown_seconds == 0
+
+    def test_cooldown_rejects_negative(self):
+        import pydantic
+        from spctr.config import SchedulesConfig
+        with pytest.raises(pydantic.ValidationError):
+            SchedulesConfig(failure_notice_cooldown_seconds=-1)
+
+    def test_texts_failure_notice_format_default(self):
+        from spctr.config import ScheduleTextsConfig
+        texts = ScheduleTextsConfig()
+        assert hasattr(texts, "failure_notice_format")
+        for ph in ("{id}", "{label}", "{error}", "{store}"):
+            assert ph in texts.failure_notice_format
+
+    def test_texts_failure_notice_format_yaml_override(self):
+        from spctr.config import SchedulesConfig
+        cfg = SchedulesConfig(**{
+            "texts": {"failure_notice_format": "X {id} {error} {store}{label}"}
+        })
+        assert cfg.texts.failure_notice_format == "X {id} {error} {store}{label}"
+
+    def test_engine_accepts_new_kwargs(self, tmp_path):
+        """ScheduleEngine.__init__ takes on_failure and cooldown kwargs."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+
+        async def fake_send(row, content):
+            pass
+
+        engine = ScheduleEngine(
+            store, send=fake_send, poll_seconds=30, tz=UTC,
+            agent_name="test", on_failure="silent",
+            failure_notice_cooldown_seconds=0.0,
+        )
+        assert engine is not None

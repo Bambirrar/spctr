@@ -7,13 +7,16 @@ observable on disk).  Agent payloads use a fake dispatch runner.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import yaml
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from spctr.config import ScheduleTextsConfig
+from spctr.config import SchedulesConfig, ScheduleTextsConfig
 from spctr.schedules import AgentResult, Schedule, ScheduleEngine, ScheduleStore
 
 UTC = ZoneInfo("UTC")
@@ -32,7 +35,9 @@ class Clock:
 
 class Harness:
     def __init__(self, tmp_path: Path, platform: str = "discord",
-                 invalid_notice_channel_id: str = "", texts=None) -> None:
+                 invalid_notice_channel_id: str = "", texts=None,
+                 on_failure: str = "notify",
+                 failure_notice_cooldown_seconds: float = 3600.0) -> None:
         self.dir = tmp_path / "schedules"
         self.store = ScheduleStore(self.dir, agent="miranda")
         self.clock = Clock(NOW)
@@ -41,18 +46,27 @@ class Harness:
         self.instructions: list[str] = []
         self.tmp = tmp_path
         self.on_agent_run = None
+        self.on_agent_raise: Exception | None = None
         self._platform = platform
         self._invalid_notice_channel_id = invalid_notice_channel_id
         self._texts = texts
+        self._on_failure = on_failure
+        self._cooldown = failure_notice_cooldown_seconds
         self.engine = self._new_engine()
 
     def _new_engine(self) -> ScheduleEngine:
+        kwargs = {}
+        if self._on_failure != "notify":
+            kwargs["on_failure"] = self._on_failure
+        if self._cooldown != 3600.0:
+            kwargs["failure_notice_cooldown_seconds"] = self._cooldown
         return ScheduleEngine(
             self.store, send=self._send, poll_seconds=POLL, tz=UTC,
             agent_name="test", platform=self._platform, clock=self.clock,
             agent_runner=self._runner,
             invalid_notice_channel_id=self._invalid_notice_channel_id,
             texts=self._texts,
+            **kwargs,
         )
 
     def restart(self) -> None:
@@ -69,6 +83,8 @@ class Harness:
         self.instructions.append(instruction)
         if self.on_agent_run is not None:
             self.on_agent_run()
+        if self.on_agent_raise is not None:
+            raise self.on_agent_raise
         return AgentResult(
             status="done", message=f"posted: {instruction}",
             exit_code=0, duration_s=0.0, log_path="",
@@ -104,6 +120,76 @@ class Harness:
     async def poll_at(self, when: datetime) -> None:
         self.clock.now = when
         await self.engine._poll_once()
+
+    def failing_command_file(self, stem: str, *extra: str,
+                             cron: str = "0 7 * * *",
+                             command: str | None = None,
+                             label: str | None = None,
+                             next_run_at: str | None = None) -> Path:
+        """A command schedule whose payload exits non-zero with one stderr
+        line, first seen with a past next_run_at so a poll fires it."""
+        lines = [
+            f"cron: \"{cron}\"",
+            "type: command",
+            f"command: \"{command or 'echo boom >&2; exit 3'}\"",
+            "platform: discord",
+            "channel: \"100\"",
+        ]
+        if label:
+            lines.append(f"label: {label}")
+        lines.extend(extra)
+        if next_run_at:
+            lines.append(f"next_run_at: \"{next_run_at}\"")
+        return self.write(stem, lines)
+
+    def agent_file(self, stem: str, *extra: str, body: str = "do it\n",
+                   next_run_at: str | None = None) -> Path:
+        lines = [
+            "cron: \"0 7 * * *\"",
+            "type: agent",
+            "platform: discord",
+            "channel: \"100\"",
+        ]
+        lines.extend(extra)
+        if next_run_at:
+            lines.append(f"next_run_at: \"{next_run_at}\"")
+        return self.write(stem, lines, body=body)
+
+    def patch_row_once(self, stem: str, **changes):
+        """Return a context manager that makes the next scan of *stem*
+        return a row with the given field changes applied.
+
+        The store validates frontmatter on every load, so a row the file
+        format cannot express (a corrupt ``payload`` JSON string, an
+        unknown ``payload_type``) cannot be authored in a valid file.
+        FR 51 covers exactly those engine-side escapes.  We inject them at
+        the store seam the engine reads (``scan``), leaving the file on
+        disk untouched; claim/advance still operate on the real file.
+        """
+        import contextlib
+
+        h = self
+
+        @contextlib.contextmanager
+        def _ctx():
+            original_scan = h.store.scan
+
+            def patched_scan():
+                valid, invalid = original_scan()
+                out = []
+                for row in valid:
+                    if row.id == stem:
+                        row = replace(row, **changes)
+                    out.append(row)
+                return out, invalid
+
+            h.store.scan = patched_scan
+            try:
+                yield
+            finally:
+                h.store.scan = original_scan
+
+        return _ctx()
 
 
 def _replace_line(path: Path, old: str, new: str) -> None:
@@ -672,3 +758,511 @@ class TestStoreReschedule:
         assert paused.read_bytes() == paused_before
         assert h.store.reschedule("missing", None, TOMORROW_7) is False
         assert not (h.dir / "missing.md").exists()
+
+
+# ===========================================================================
+# spc-1199 — Schedule failure visibility (FR 50–56, AC2/AC4/AC5/AC6/AC7)
+# ===========================================================================
+
+PAST_DUE = "2026-10-20T11:00:00+00:00"
+STORE_DIR = None  # set per-test from h.dir
+
+
+def _failure_notices(h: Harness) -> list[str]:
+    """The failure-notice posts (⚠️ lines) among everything sent."""
+    return [c for _d, c in h.sent if c.startswith("⚠️")]
+
+
+class TestAC2Escapes:
+    """FR 51: a payload execution that raises before a result exists posts
+    one failure notice and still advances with last_status: failed."""
+
+    async def test_r1_agent_runner_raises(self, tmp_path):
+        """AC2-r1: injected agent_runner raises FileNotFoundError('spctr').
+
+        One notice to the row's destination carrying the schedule id, the
+        label and ``FileNotFoundError: spctr``; the file records
+        last_status: failed with the truncated error and next_run_at
+        advances.
+        """
+        h = Harness(tmp_path)
+        h.agent_file("df-run", "label: Daily Fail",
+                     next_run_at=PAST_DUE)
+        h.on_agent_raise = FileNotFoundError("spctr")
+
+        await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        text = notices[0]
+        assert h.sent[0][0] == "100"  # the row's own destination
+        assert "df-run" in text  # schedule id
+        assert "Daily Fail" in text  # label
+        assert "FileNotFoundError: spctr" in text
+        assert len(text) < 400  # bounded, not the full traceback
+
+        row = h.store.get("df-run")
+        assert row.last_status == "failed"
+        assert "FileNotFoundError" in (row.last_error or "")
+        assert row.next_run_at > NOW
+        assert row.status == "active"
+
+    async def test_r1_error_capped_at_200(self, tmp_path):
+        """AC2-r1 cap: a long exception message is truncated to 200 chars
+        in the notice (and the recorded last_error)."""
+        h = Harness(tmp_path)
+        h.agent_file("long-err", next_run_at=PAST_DUE)
+        h.on_agent_raise = RuntimeError("x" * 500)
+
+        await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        # The {error} placeholder is capped at 200 characters: the notice
+        # never carries the full 500-char message.
+        assert "x" * 201 not in notices[0]
+        assert "RuntimeError" in notices[0]
+        row = h.store.get("long-err")
+        assert row.last_status == "failed"
+        assert len(row.last_error or "") <= 200
+
+    async def test_r2_payload_json_fails(self, tmp_path):
+        """AC2-r2: the payload field fails json.loads.
+
+        Escape notice via the _poll_once outer except path: exactly one
+        post, and the advance still happens.
+        """
+        h = Harness(tmp_path)
+        h.command_file("badpayload", PAST_DUE)
+
+        with h.patch_row_once("badpayload", payload="{not json"):
+            await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        assert "badpayload" in notices[0]
+        # json.JSONDecodeError type and message appear (capped).
+        assert "JSONDecodeError" in notices[0]
+
+        row = h.store.get("badpayload")
+        assert row.last_status == "failed"
+        assert row.next_run_at > NOW
+
+    async def test_r2_exactly_one_notice_per_occurrence(self, tmp_path):
+        """AC2-r2 / FR 52: one failed occurrence produces at most one
+        notice — the escape path must not double-post."""
+        h = Harness(tmp_path)
+        h.command_file("badpayload", PAST_DUE)
+
+        with h.patch_row_once("badpayload", payload="{not json"):
+            await h.poll_at(NOW)
+
+        assert len(h.sent) == 1
+
+    async def test_r3_unknown_payload_type(self, tmp_path):
+        """AC2-r3: payload_type neither command nor agent.
+
+        Escape notice via the unknown-payload_type branch; the advance is
+        unchanged (still records and advances as today).
+        """
+        h = Harness(tmp_path)
+        h.command_file("weird", PAST_DUE)
+
+        with h.patch_row_once("weird", payload_type="rocket"):
+            await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        assert "weird" in notices[0]
+
+        row = h.store.get("weird")
+        assert row.last_status == "failed"
+        assert row.next_run_at > NOW
+
+
+class TestAC4NoticeText:
+    """FR 53: the failure notice is a template with {id} {label} {error}
+    {store}; default form plus the resolved store directory."""
+
+    async def test_r1_command_failure_with_label(self, tmp_path):
+        """AC4-r1: command exits non-zero, schedule has a label.
+
+        The notice matches the default failure_notice_format with {id},
+        ' (label)', the first stderr line and the resolved store dir.
+        """
+        h = Harness(tmp_path)
+        h.failing_command_file("digest", label="Daily Digest",
+                               next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        text = notices[0]
+        assert text.startswith("⚠️ Schedule digest (Daily Digest) failed: ")
+        assert "boom" in text  # first stderr line
+        assert str(h.dir) in text  # resolved store directory
+        assert h.sent[0][0] == "100"
+
+    async def test_r2_command_failure_without_label(self, tmp_path):
+        """AC4-r2: same, schedule without a label — no empty parentheses."""
+        h = Harness(tmp_path)
+        h.failing_command_file("plain", next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        text = notices[0]
+        assert "Schedule plain failed:" in text
+        assert "()" not in text  # no empty parentheses
+        assert "boom" in text
+        assert str(h.dir) in text
+
+    async def test_r2_first_stderr_line_only(self, tmp_path):
+        """FR 53: {error} is the FIRST line of error_line, capped at 200,
+        and the notice carries the resolved store directory."""
+        h = Harness(tmp_path)
+        h.failing_command_file(
+            "multiline",
+            command="echo line1 >&2; echo line2 >&2; exit 1",
+            next_run_at=PAST_DUE,
+        )
+
+        await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        assert "line1" in notices[0]
+        assert "line2" not in notices[0]
+        # FR 53: the notice also carries the resolved store directory —
+        # this is the new behavior that does not exist yet.
+        assert str(h.dir) in notices[0]
+
+    async def test_r3_yaml_override_changes_posted_text(self, tmp_path):
+        """AC4-r3: agent.schedules.texts.failure_notice_format overridden
+        in YAML changes the posted text verbatim, placeholders filled."""
+        cfg = SchedulesConfig()
+        raw = yaml.safe_load(
+            "texts:\n"
+            "  failure_notice_format: \"FAIL {id}{label} :: {error} @ {store}\"\n"
+        )
+        cfg = SchedulesConfig(**raw)
+        h = Harness(tmp_path, texts=cfg.texts)
+        h.failing_command_file("ovr", label="My Label",
+                               next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        text = notices[0]
+        assert text.startswith("FAIL ovr (My Label) :: ")
+        assert "boom" in text
+        assert str(h.dir) in text
+        assert "⚠️" not in text  # override replaces the default form
+
+    async def test_default_template_field_exists(self):
+        """FR 53: failure_notice_format is a ScheduleTextsConfig field
+        defaulting to the current form plus the store pointer."""
+        texts = ScheduleTextsConfig()
+        assert hasattr(texts, "failure_notice_format")
+        default = texts.failure_notice_format
+        for ph in ("{id}", "{label}", "{error}", "{store}"):
+            assert ph in default
+        assert default.startswith("⚠️ Schedule {id}")
+
+
+class TestAC5Policy:
+    """FR 54: on_failure policy — silent records+logs but posts nothing;
+    notify is the default; unknown values invalidate the file (FR40)."""
+
+    async def test_r1_silent_posts_nothing(self, tmp_path, caplog):
+        """AC5-r1: on_failure: silent, failing payload.
+
+        No post; one WARNING log with agent, id and error line;
+        last_status: failed written.
+        """
+        h = Harness(tmp_path)
+        h.failing_command_file("quiet", "on_failure: silent",
+                               next_run_at=PAST_DUE)
+
+        with caplog.at_level(logging.WARNING, logger="spctr.schedules.engine"):
+            await h.poll_at(NOW)
+
+        assert _failure_notices(h) == []
+        assert h.sent == []  # nothing posted at all
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+            and r.name == "spctr.schedules.engine"
+        ]
+        assert len(warnings) == 1
+        msg = warnings[0].getMessage()
+        assert "test" in msg  # agent name
+        assert "quiet" in msg  # schedule id
+        assert "boom" in msg  # error line
+
+        row = h.store.get("quiet")
+        assert row.last_status == "failed"
+        assert "boom" in (row.last_error or "")
+
+    async def test_r1_silent_success_posts_as_today(self, tmp_path):
+        """AC5-r1: a silent schedule's SUCCESS still posts as today, and
+        the on_failure: silent key is accepted by the store (new)."""
+        h = Harness(tmp_path)
+        h.agent_file("quiet-ok", "on_failure: silent",
+                     next_run_at=PAST_DUE)
+
+        # The store must parse the on_failure key (new behavior).
+        row = h.store.get("quiet-ok")
+        assert row is not None
+        assert row.on_failure == "silent"
+
+        await h.poll_at(NOW)
+
+        # Success from a silent schedule posts the result message.
+        assert h.sent == [("100", "posted: do it\n")]
+        assert _failure_notices(h) == []
+
+    async def test_r2_no_key_defaults_to_notify(self, tmp_path):
+        """AC5-r2: file with no on_failure key resolves notify and posts;
+        the store-level default is notify (new field)."""
+        h = Harness(tmp_path)
+        h.failing_command_file("deflt", next_run_at=PAST_DUE)
+
+        # The store exposes the default on_failure value (new field).
+        row = h.store.get("deflt")
+        assert row is not None
+        assert row.on_failure == "notify"
+
+        await h.poll_at(NOW)
+
+        assert len(_failure_notices(h)) == 1
+
+    async def test_r2_engine_level_default_notify(self, tmp_path):
+        """AC5-r2: the engine's on_failure default is notify and the
+        engine accepts the new kwargs (new constructor params)."""
+        h = Harness(tmp_path)  # Harness defaults on_failure="notify"
+        h.failing_command_file("deflt2", next_run_at=PAST_DUE)
+
+        # The engine accepts the new constructor kwargs (FR 54/55).
+        import inspect
+        sig = inspect.signature(type(h.engine).__init__)
+        assert "on_failure" in sig.parameters
+        assert "failure_notice_cooldown_seconds" in sig.parameters
+        assert sig.parameters["on_failure"].default == "notify"
+        assert sig.parameters["failure_notice_cooldown_seconds"].default == 3600.0
+
+        await h.poll_at(NOW)
+        assert len(_failure_notices(h)) == 1
+
+    async def test_r3_unknown_value_invalid_file(self, tmp_path, caplog):
+        """AC5-r3: on_failure: maybe — invalid via the FR40 path:
+        one ERROR, one invalid-file notice, never run."""
+        h = Harness(tmp_path, invalid_notice_channel_id="99")
+        before = h.write("maybe", [
+            "cron: \"0 7 * * *\"",
+            "type: command",
+            f"command: \"printf x >> {h.marker('maybe')}\"",
+            "platform: discord",
+            "channel: \"100\"",
+            "on_failure: maybe",
+            f"next_run_at: \"{PAST_DUE}\"",
+        ]).read_bytes()
+
+        with caplog.at_level(logging.INFO):
+            await h.poll_at(NOW)
+            await h.poll_at(NOW + timedelta(seconds=30))
+
+        # Never ran.
+        assert h.fired("maybe") == 0
+        # File untouched.
+        assert (h.dir / "maybe.md").read_bytes() == before
+        # One ERROR log for the invalid file.
+        errs = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR
+            and r.name == "spctr.schedules.engine"
+            and "file=maybe.md" in r.getMessage()
+        ]
+        assert len(errs) == 1
+        assert "on_failure" in errs[0].getMessage()
+        # One invalid-file notice (to the fallback channel 99).
+        invalid_notices = [c for _d, c in h.sent if "maybe.md" in c]
+        assert len(invalid_notices) == 1
+        # No failure notice (the file never ran).
+        assert _failure_notices(h) == []
+
+
+class TestAC6Cooldown:
+    """FR 55: per-schedule cooldown ledger in engine memory; re-post on
+    reason change; suppression never writes to the file."""
+
+    async def test_r1_same_reason_within_cooldown_suppressed(self, tmp_path):
+        """AC6-r1: two consecutive failures, same {error}, within cooldown
+        — first posts, second suppressed; both recorded in the file."""
+        h = Harness(tmp_path, failure_notice_cooldown_seconds=3600.0)
+        h.failing_command_file("rep", cron="* * * * *",
+                               next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)                      # occurrence 1: posts
+        await h.poll_at(NOW + timedelta(minutes=1))  # occurrence 2: suppressed
+
+        notices = _failure_notices(h)
+        assert len(notices) == 1
+        row = h.store.get("rep")
+        assert row.last_status == "failed"
+        # Both occurrences recorded (last_run_at is the second one).
+        assert row.last_run_at == NOW + timedelta(minutes=1)
+
+    async def test_r2_reason_change_posts_immediately(self, tmp_path):
+        """AC6-r2: a different {error} string while the cooldown is running
+        posts immediately.  Also proves the same-reason case is suppressed
+        (otherwise 'posts immediately' proves nothing)."""
+        h = Harness(tmp_path, failure_notice_cooldown_seconds=3600.0)
+        path = h.failing_command_file("chg", cron="* * * * *",
+                                      next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)  # "boom" posts
+        # Same reason within cooldown: suppressed (new FR 55 behavior).
+        await h.poll_at(NOW + timedelta(minutes=1))
+        assert len(_failure_notices(h)) == 1
+
+        _replace_line(path, "echo boom >&2", "echo different >&2")
+        await h.poll_at(NOW + timedelta(minutes=2))  # new reason: posts
+
+        notices = _failure_notices(h)
+        assert len(notices) == 2
+        assert "boom" in notices[0]
+        assert "different" in notices[1]
+
+    async def test_r3_same_reason_after_cooldown_posts_again(self, tmp_path):
+        """AC6-r3: same failure string again after the injected clock passes
+        the cooldown — posts again."""
+        h = Harness(tmp_path, failure_notice_cooldown_seconds=60.0)
+        h.failing_command_file("cool", cron="* * * * *",
+                               next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)                                   # posts
+        await h.poll_at(NOW + timedelta(seconds=30))           # suppressed
+        await h.poll_at(NOW + timedelta(seconds=90))           # cooldown passed: posts
+
+        notices = _failure_notices(h)
+        assert len(notices) == 2
+
+    async def test_r4_no_ledger_state_in_file(self, tmp_path):
+        """AC6-r4: after suppressions the schedule file carries no ledger
+        state — only last_status/last_error as runtime keys.  Also proves
+        suppression actually happened (otherwise the test is vacuous)."""
+        h = Harness(tmp_path, failure_notice_cooldown_seconds=3600.0)
+        h.failing_command_file("ledger", cron="* * * * *",
+                               next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)
+        await h.poll_at(NOW + timedelta(minutes=1))
+        await h.poll_at(NOW + timedelta(minutes=2))
+
+        # Suppression actually happened: only the first occurrence posted.
+        assert len(_failure_notices(h)) == 1
+
+        text = (h.dir / "ledger.md").read_text(encoding="utf-8")
+        # Only the standard runtime keys; no notified/cooldown/ledger key.
+        for forbidden in ("notified", "cooldown", "ledger", "last_notified"):
+            assert forbidden not in text
+        assert "last_status: failed" in text
+        assert "last_error:" in text
+
+    async def test_zero_cooldown_posts_every_time(self, tmp_path):
+        """AC2-r4: failure_notice_cooldown_seconds: 0 — every occurrence
+        posts (no cooldown), still reason-change aware."""
+        h = Harness(tmp_path, failure_notice_cooldown_seconds=0.0)
+        h.failing_command_file("zero", cron="* * * * *",
+                               next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)
+        await h.poll_at(NOW + timedelta(seconds=30))
+        await h.poll_at(NOW + timedelta(seconds=60))
+
+        notices = _failure_notices(h)
+        assert len(notices) == 3
+
+
+class TestAC7BestEffort:
+    """FR 56: a failure-notice post that raises is logged with traceback,
+    never stops the poll, never prevents the advance, leaves the schedule
+    active and due at its next occurrence."""
+
+    async def test_r1_send_raises_on_failure_notice(self, tmp_path, caplog):
+        """AC7-r1: fake send raises on the failure notice — logged with
+        traceback; poll continues; schedule active and due next occurrence."""
+        h = Harness(tmp_path)
+        h.failing_command_file("best", cron="* * * * *",
+                               next_run_at=PAST_DUE)
+        h.command_file("sibling", cron="* * * * *")  # healthy sibling
+
+        attempts = 0
+
+        async def failing_send(row, content):
+            nonlocal attempts
+            if content.startswith("⚠️"):
+                attempts += 1
+                raise RuntimeError("post failed")
+            h.sent.append((row.dest_channel_id, content))
+            h.topics.append(row.topic)
+
+        h.engine._send = failing_send
+
+        with caplog.at_level(logging.INFO):
+            await h.poll_at(NOW)
+
+        assert attempts == 1
+        # Logged with a traceback (exc_info present).
+        errs = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR
+            and r.exc_info is not None
+        ]
+        assert any("post failed" in str(r.exc_info[1]) for r in errs)
+        # The sibling still fired — the poll continued.
+        assert h.fired("sibling") == 1
+        # The failing schedule advanced and stays active.
+        row = h.store.get("best")
+        assert row.last_status == "failed"
+        assert row.status == "active"
+        assert row.next_run_at > NOW
+        # It is due again at its next occurrence.
+        assert h.store.due(NOW + timedelta(minutes=1), "discord")
+
+
+class TestAC7LedgerSurvivesSuccess:
+    """FR 55/FR 50: a success after a suppressed failure posts as today and
+    the ledger entry is retained for reason-change comparison."""
+
+    async def test_r2_success_after_suppressed_failure(self, tmp_path):
+        """AC7-r2: successful occurrence after a suppressed failure posts
+        as today; no failure notice; ledger retained for reason-change."""
+        h = Harness(tmp_path, failure_notice_cooldown_seconds=3600.0)
+        path = h.failing_command_file("flip", cron="* * * * *",
+                                      next_run_at=PAST_DUE)
+
+        await h.poll_at(NOW)  # failure: posts
+        await h.poll_at(NOW + timedelta(minutes=1))  # same failure: suppressed
+
+        # Now the payload succeeds.
+        _replace_line(path, "echo boom >&2; exit 3", "echo ok")
+        await h.poll_at(NOW + timedelta(minutes=2))
+
+        # The success posted nothing itself (command success has no result
+        # post); no failure notice was posted for it.
+        assert len(_failure_notices(h)) == 1
+        row = h.store.get("flip")
+        assert row.last_status == "ok"
+
+        # The ledger entry is retained: a new failure with a DIFFERENT
+        # reason posts immediately even though the cooldown is running.
+        _replace_line(path, "echo ok", "echo brandnew >&2; exit 1")
+        await h.poll_at(NOW + timedelta(minutes=3))
+        notices = _failure_notices(h)
+        assert len(notices) == 2
+        assert "brandnew" in notices[1]

@@ -1602,3 +1602,70 @@ class TestIdValidation:
 
         source = Path(store_module.__file__).read_text(encoding="utf-8")
         assert source.count('f"{schedule_id}.md"') == 1
+
+
+# ---------------------------------------------------------------------------
+# spc-1199 — on_failure schedule-file key (FR 54)
+# ---------------------------------------------------------------------------
+
+class TestOnFailureKey:
+    """The ``on_failure`` user key: notify|silent, validated like on_miss,
+    rendered only when it differs from the notify default."""
+
+    def test_silent_round_trips(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        _write_schedule_file(
+            tmp_path / "schedules", "quiet.md",
+            USER_BASE + "on_failure: silent\n",
+            "notes",
+        )
+        row = store.get("quiet")
+        assert row is not None
+        assert row.on_failure == "silent"
+
+    def test_absent_defaults_to_notify(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        _write_schedule_file(tmp_path / "schedules", "plain.md", USER_BASE, "notes")
+        row = store.get("plain")
+        assert row is not None
+        assert row.on_failure == "notify"
+
+    def test_unknown_value_invalid(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        _write_schedule_file(
+            tmp_path / "schedules", "maybe.md",
+            USER_BASE + "on_failure: maybe\n",
+            "notes",
+        )
+        valid, invalid = store.scan()
+        assert valid == []
+        assert [e.filename for e in invalid] == ["maybe.md"]
+        assert "on_failure" in invalid[0].reason
+
+    def test_render_writes_key_when_not_notify(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sid = store.create(_make_schedule(on_failure="silent"))
+        text = (tmp_path / "schedules" / f"{sid}.md").read_text(encoding="utf-8")
+        assert "on_failure: silent" in text
+        # It sits after on_miss in the rendered frontmatter.
+        assert text.index("on_miss:") < text.index("on_failure:")
+
+    def test_render_omits_key_when_notify(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sid = store.create(_make_schedule(on_failure="notify"))
+        text = (tmp_path / "schedules" / f"{sid}.md").read_text(encoding="utf-8")
+        assert "on_failure" not in text
+
+    def test_survives_runtime_rewrite(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        _write_schedule_file(
+            tmp_path / "schedules", "keep.md",
+            USER_BASE + "on_failure: silent\n"
+            "next_run_at: '2026-10-20T13:59:59+00:00'\n",
+            "notes",
+        )
+        assert store.claim("keep") is True
+        store.advance_after_run("keep", NOW + timedelta(days=1), NOW, "failed", "boom")
+        text = (tmp_path / "schedules" / "keep.md").read_text(encoding="utf-8")
+        assert "on_failure: silent" in text
+        assert store.get("keep").on_failure == "silent"
