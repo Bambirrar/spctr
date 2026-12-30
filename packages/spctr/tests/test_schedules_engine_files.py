@@ -954,9 +954,11 @@ class TestAC4NoticeText:
 
         await h.poll_at(NOW)
 
-        notices = _failure_notices(h)
-        assert len(notices) == 1
-        text = notices[0]
+        # The override replaces the default form verbatim, so the ⚠️-prefix
+        # filter cannot see it; assert on the raw posts instead.
+        assert len(h.sent) == 1
+        assert h.sent[0][0] == "100"
+        text = h.sent[0][1]
         assert text.startswith("FAIL ovr (My Label) :: ")
         assert "boom" in text
         assert str(h.dir) in text
@@ -1091,8 +1093,9 @@ class TestAC5Policy:
         # One invalid-file notice (to the fallback channel 99).
         invalid_notices = [c for _d, c in h.sent if "maybe.md" in c]
         assert len(invalid_notices) == 1
-        # No failure notice (the file never ran).
-        assert _failure_notices(h) == []
+        # No failure notice (the file never ran); the FR40 invalid-file
+        # notice is a different post and stays provable above.
+        assert [c for c in _failure_notices(h) if "maybe.md" not in c] == []
 
 
 class TestAC6Cooldown:
@@ -1186,9 +1189,13 @@ class TestAC6Cooldown:
         h.failing_command_file("zero", cron="* * * * *",
                                next_run_at=PAST_DUE)
 
+        # cron '* * * * *': polls at NOW/+30s/+60s cross only two minute
+        # boundaries (the first-sight fire at NOW and the 12:01 fire), so a
+        # fourth poll at NOW+2min is needed to see the third occurrence.
         await h.poll_at(NOW)
         await h.poll_at(NOW + timedelta(seconds=30))
         await h.poll_at(NOW + timedelta(seconds=60))
+        await h.poll_at(NOW + timedelta(minutes=2))
 
         notices = _failure_notices(h)
         assert len(notices) == 3
