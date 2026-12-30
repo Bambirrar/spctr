@@ -390,6 +390,49 @@ class TestInvalidFileNotice:
 
 
 # ---------------------------------------------------------------------------
+# spctr-149: post_from survives runtime rewrites and validates as a string
+# ---------------------------------------------------------------------------
+
+class TestPostFromStore:
+    async def test_r6_survives_runtime_rewrite(self, tmp_path):
+        h = Harness(tmp_path)
+        path = h.write("brief", [
+            "cron: \"0 7 * * *\"", "type: agent", "platform: discord",
+            "channel: \"100\"", "post_from: \"**Illium:\"", PAST,
+        ], body="summarize\n")
+        row = h.store.get("brief")
+        assert row is not None and row.post_from == "**Illium:"
+
+        await h.poll_at(NOW)
+
+        text = path.read_text(encoding="utf-8")
+        assert "post_from: '**Illium:'" in text
+        assert h.store.get("brief").post_from == "**Illium:"
+        assert h.store.get("brief").last_status == "ok"
+
+    def test_r7_non_string_is_invalid(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        path = tmp_path / "schedules" / "brief.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "---\n"
+            "cron: \"0 7 * * *\"\n"
+            "type: agent\n"
+            "platform: discord\n"
+            "channel: \"100\"\n"
+            "post_from: 3\n"
+            "next_run_at: \"2026-10-20T11:00:00+00:00\"\n"
+            "---\n\n"
+            "summarize\n",
+            encoding="utf-8",
+        )
+        _valid, invalid = store.scan()
+        assert len(invalid) == 1
+        assert invalid[0].filename == "brief.md"
+        assert "post_from" in invalid[0].reason
+
+
+# ---------------------------------------------------------------------------
 # AC43: file deleted mid-payload
 # ---------------------------------------------------------------------------
 

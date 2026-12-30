@@ -486,7 +486,19 @@ class ScheduleEngine:
         if result.success:
             if not result.message:
                 return
-            chunks = split_message(result.message)
+            message = result.message
+            if sched.post_from:
+                lines = message.splitlines(keepends=True)
+                for index, line in enumerate(lines):
+                    if line.startswith(sched.post_from):
+                        message = "".join(lines[index:])
+                        break
+                else:
+                    logger.warning(
+                        "schedule post_from not found: agent=%s id=%s",
+                        self._name, sched.id,
+                    )
+            chunks = split_message(message)
             for chunk in chunks:
                 try:
                     await self._send(sched, chunk)

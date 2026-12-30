@@ -1078,7 +1078,12 @@ result to the destination channel.
 
 - **Status `done`:** posts the envelope's `message` field verbatim, split
   into chunks of at most 2000 characters (breaking at the last newline at
-  or before the limit). An empty message posts nothing.
+  or before the limit). An empty message posts nothing. The optional
+  `post_from: "<text>"` frontmatter key instead posts from the first line
+  that starts with `<text>`; the cut happens before the 2000-character
+  split. If no line starts with it, the whole message is posted and one
+  warning names the schedule. An absent or empty `post_from` leaves the
+  message unchanged. The value must be a string.
 - **Any other status** (`failed`, `needs-input`, `escalation`, `timeout`,
   `error`): posts one `⚠️` line naming the status. The schedule stays active.
 
