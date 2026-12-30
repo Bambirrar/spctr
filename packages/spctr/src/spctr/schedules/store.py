@@ -89,6 +89,7 @@ USER_KEYS = (
     "on_miss",
     "channel",
     "topic",
+    "post_from",
 )
 # Create-path extras: written after the known keys when set, preserved
 # on rewrite, never required.
@@ -126,6 +127,9 @@ class Schedule:
     # FR37: the Zulip post topic (``topic`` key); empty for Discord rows
     # and for a Zulip file that leaves it to ``schedules.zulip_topic``.
     topic: str = ""
+    # Optional agent-payload heading: post from the first line starting
+    # with this text; empty preserves the message verbatim.
+    post_from: str = ""
 
 
 class Destination(Protocol):
@@ -517,6 +521,8 @@ class ScheduleStore:
             data["agent"], str
         ):
             return None, "invalid agent value", None
+        if "post_from" in data and not isinstance(data["post_from"], str):
+            return None, "invalid post_from value", None
         on_miss = data.get("on_miss", "run_late")
         if on_miss not in ("run_late", "skip"):
             return None, f"unknown on_miss {on_miss!r}", None
@@ -569,6 +575,7 @@ class ScheduleStore:
             last_status=(str(data["last_status"]) if data.get("last_status") else None),
             last_error=(str(data["last_error"]) if data.get("last_error") else None),
             topic=topic,
+            post_from=data.get("post_from", ""),
         )
         return row, None, {
             "user": ordered,
@@ -609,6 +616,8 @@ class ScheduleStore:
             values["channel"] = row.dest_channel_id
         if row.topic:
             values["topic"] = row.topic
+        if row.post_from:
+            values["post_from"] = row.post_from
         body = ""
         if row.payload_type == "command":
             payload = json.loads(row.payload)
