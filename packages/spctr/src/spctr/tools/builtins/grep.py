@@ -5,6 +5,9 @@ import asyncio
 import fnmatch
 import os
 import re
+import stat
+import time
+from collections.abc import Callable, Iterator
 
 from spctr.tools.workspace_floor import WorkspaceFloor
 
@@ -21,6 +24,13 @@ _DEFAULT_IGNORE_DIRS = {
     "build",
 }
 
+# Default bounds on the work of one search.
+_MAX_FILE_BYTES = 20_000_000
+_MAX_SECONDS = 120.0
+
+# How many over-size files the skip notice names before it only counts them.
+_NAMED_SKIPS = 3
+
 
 class GrepTool:
     """Search files for lines matching a pattern.
@@ -36,13 +46,20 @@ class GrepTool:
     * any matching line longer than ``max_line_length`` is truncated;
     * at most ``max_matches`` matching lines are emitted, with a suppression
       notice appended when there are more.
+
+    So is the work, because a file is read whole (spc-1221: a 3.9 GB database
+    in the searched tree took a build down with it):
+
+    * a file over ``max_file_bytes`` is skipped, and the result says which;
+    * a search over ``max_seconds`` stops with what it has, and says so;
+    * anything that is not a regular file (pipe, socket, device) is skipped.
     """
 
     name = "grep"
     description = (
-        "Search file contents for a pattern. Accepts a single file or a "
-        "directory (searched recursively). Supports regex or literal matching "
-        "and an optional glob to scope which files are searched."
+        "Search file contents for a pattern (regex or literal) in one file "
+        "or a directory tree, optionally scoped by a filename glob. Finds "
+        "where a name, string or error appears."
     )
     input_schema = {
         "type": "object",
@@ -75,9 +92,13 @@ class GrepTool:
         max_matches: int = 100,
         ignore_dirs: set[str] | None = None,
         workspace_root: str | None = None,
+        max_file_bytes: int = _MAX_FILE_BYTES,
+        max_seconds: float = _MAX_SECONDS,
     ) -> None:
         self.max_line_length = max_line_length
         self.max_matches = max_matches
+        self.max_file_bytes = max_file_bytes
+        self.max_seconds = max_seconds
         # Merge with defaults — never replace. Defaults always apply.
         self.ignore_dirs = _DEFAULT_IGNORE_DIRS | (ignore_dirs or set())
         self.floor = WorkspaceFloor(workspace_root)
@@ -107,6 +128,8 @@ class GrepTool:
             self.max_matches,
             effective_ignore,
             self.floor,
+            self.max_file_bytes,
+            self.max_seconds,
         )
 
 
@@ -119,39 +142,35 @@ def _grep(
     max_matches: int,
     ignore_dirs: set[str],
     floor: WorkspaceFloor | None = None,
+    max_file_bytes: int = _MAX_FILE_BYTES,
+    max_seconds: float = _MAX_SECONDS,
 ) -> str:
     if regex:
         compiled = re.compile(pattern)
     else:
         compiled = re.compile(re.escape(pattern))
 
-    if os.path.isdir(path):
-        files = []
-        for dirpath, dirnames, filenames in os.walk(path):
-            # Prune ignored directories in place so os.walk won't descend.
-            dirnames[:] = [d for d in dirnames if d not in ignore_dirs]
-            for filename in filenames:
-                if glob is not None and not fnmatch.fnmatch(filename, glob):
-                    continue
-                candidate = os.path.join(dirpath, filename)
-                # A symlinked file inside the tree can still point outside it.
-                if floor is not None and not floor.contains(candidate):
-                    continue
-                files.append(candidate)
-    else:
-        if glob is not None and not fnmatch.fnmatch(os.path.basename(path), glob):
-            files = []
-        else:
-            files = [path]
+    deadline = time.monotonic() + max_seconds
+
+    def expired() -> bool:
+        return time.monotonic() >= deadline
 
     matches: list[str] = []
     total_found = 0
     capped = False
-    for filepath in files:
+    oversized: list[str] = []
+    for filepath in _files(path, glob, ignore_dirs, floor, expired):
         try:
+            if not stat.S_ISREG(os.stat(filepath).st_mode):
+                continue
             with open(filepath, "rb") as fb:
-                raw = fb.read()
+                # One byte past the limit tells "at" from "over", also for a
+                # file that grows or reports no size.
+                raw = fb.read(max_file_bytes + 1)
         except OSError:
+            continue
+        if len(raw) > max_file_bytes:
+            oversized.append(filepath)
             continue
 
         # Robust binary skip: a NUL byte means binary even if UTF-8-decodable.
@@ -171,17 +190,53 @@ def _grep(
                 else:
                     capped = True
 
-    if not matches:
-        return "No matches found."
-
-    output = "\n".join(matches)
+    output = "\n".join(matches) if matches else "No matches found."
     if capped:
         omitted = total_found - len(matches)
         output += (
             f"\n[output limited to {len(matches)} matches; "
             f"{omitted} more match(es) omitted]"
         )
+    if oversized:
+        named = ", ".join(oversized[:_NAMED_SKIPS])
+        more = ", ..." if len(oversized) > _NAMED_SKIPS else ""
+        output += (
+            f"\n[skipped {len(oversized)} file(s) larger than "
+            f"{max_file_bytes} bytes: {named}{more}]"
+        )
+    if expired():
+        output += (
+            f"\n[search stopped after {max_seconds:g} s; results are partial, "
+            f"narrow the path or the glob]"
+        )
     return output
+
+
+def _files(
+    path: str,
+    glob: str | None,
+    ignore_dirs: set[str],
+    floor: WorkspaceFloor | None,
+    expired: Callable[[], bool],
+) -> Iterator[str]:
+    """The files to search, one at a time, until `expired` says stop."""
+    if not os.path.isdir(path):
+        if glob is None or fnmatch.fnmatch(os.path.basename(path), glob):
+            yield path
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        # Prune ignored directories in place so os.walk won't descend.
+        dirnames[:] = [d for d in dirnames if d not in ignore_dirs]
+        for filename in filenames:
+            if expired():
+                return
+            if glob is not None and not fnmatch.fnmatch(filename, glob):
+                continue
+            candidate = os.path.join(dirpath, filename)
+            # A symlinked file inside the tree can still point outside it.
+            if floor is not None and not floor.contains(candidate):
+                continue
+            yield candidate
 
 
 def _truncate_line(line: str, max_line_length: int) -> str:

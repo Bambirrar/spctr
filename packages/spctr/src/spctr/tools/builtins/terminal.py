@@ -23,7 +23,11 @@ class TerminalTool:
     # familiar name still gets a working call. The config may declare its own
     # ``bash`` tool, which then wins over this alias.
     aliases = ["bash"]
-    description = "Run a shell command and return its output (stdout and stderr combined)."
+    description = (
+        "Run a shell command and return its output (stdout and stderr). Use "
+        "it to get work going on this box: git, bd (beads), tests, scripts, "
+        "builds."
+    )
     input_schema = {
         "type": "object",
         "properties": {

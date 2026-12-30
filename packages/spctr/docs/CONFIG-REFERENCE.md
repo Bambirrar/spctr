@@ -142,7 +142,7 @@ Built-in tools to register. Each entry:
 | `file_read` | `spctr.tools.builtins.file_read.FileReadTool` | `max_bytes` (int, default: 1000000) |
 | `file_write` | `spctr.tools.builtins.file_write.FileWriteTool` | none |
 | `edit` | `spctr.tools.builtins.edit.EditTool` | none |
-| `grep` | `spctr.tools.builtins.grep.GrepTool` | `max_line_length` (int, default: 500), `max_matches` (int, default: 100), `ignore_dirs` (set[str], optional, merged with built-in defaults) |
+| `grep` | `spctr.tools.builtins.grep.GrepTool` | `max_line_length` (int, default: 500), `max_matches` (int, default: 100), `max_file_bytes` (int, default: 20000000; a larger file is skipped and named in the result), `max_seconds` (float, default: 120; a longer search stops with partial results and says so), `ignore_dirs` (set[str], optional, merged with built-in defaults) |
 | `glob` | `spctr.tools.builtins.glob.GlobTool` | `max_results` (int, default: 1000) |
 | `web_search` | `spctr.tools.builtins.web_search.WebSearchTool` | `base_url` (str, required — SearXNG URL), `max_results` (int, default: 5) |
 | `code_exec` | `spctr.tools.builtins.code_exec.CodeExecTool` | `timeout` (int, default: 10) |
@@ -1007,6 +1007,8 @@ agent:
     agent_timeout_seconds: 600.0
     zulip_topic: schedules       # default
     # invalid_notice_channel_id: ""   # fallback channel for invalid-file notices (empty: log only)
+    # on_failure: notify               # default failure policy: notify|silent
+    # failure_notice_cooldown_seconds: 3600.0  # per-schedule cooldown (0 = off)
     # store_path: ~/.sr2/state/{agent}/schedules/   # default (directory)
 ```
 
@@ -1021,7 +1023,17 @@ when the request names none, and the topic a Zulip schedule file without a
 `topic` key posts to (FR47). `invalid_notice_channel_id` is the fallback
 channel a schedule-invalid notice posts to when the file's own
 frontmatter has no usable destination; empty (the default) means the
-engine logs the invalid file at ERROR without posting.
+engine logs the invalid file at ERROR without posting. `on_failure` is
+the default failure-notice policy for schedules whose file carries no
+`on_failure` key: `notify` (the default) posts a failure notice,
+`silent` records the failure and logs a WARNING but posts nothing. An
+explicit file-level `on_failure: notify` posts even when the engine-level
+policy is `silent`; an explicit `on_failure: silent` always suppresses.
+`failure_notice_cooldown_seconds` is the per-schedule cooldown for the
+failure notice: a repeated failure carrying the same one-line error
+inside the cooldown is suppressed; 0 disables the cooldown. The
+cooldown ledger lives in engine memory only, never in the schedule
+file.
 
 ### Tool texts (`agent.schedules.texts`)
 
@@ -1053,6 +1065,7 @@ Template fields and their placeholders:
 | `destination_topic_format` | `{channel}`, `{topic}` (Zulip rows with a topic) |
 | `cancelled_message`, `executed_message` | `{id}` |
 | `invalid_file_notice` | `{filename}`, `{reason}` |
+| `failure_notice_format` | `{id}`, `{label}` (` (label)` when set, else empty), `{error}` (one-line, capped at 200), `{store}` (resolved store directory) |
 | `unknown_action_error` | `{action}` |
 | `invalid_cron_error` | `{reason}` (parser message) |
 | `unknown_payload_type_error` | `{type}` |
@@ -1096,8 +1109,13 @@ rows default to `run_late`) advances past now without firing.
 Runs a shell command with captured stdout/stderr to a log file under
 `~/.sr2/logs/schedules/<agent>/<YYYY-MM-DD>/`. Exit 0 posts nothing.
 Non-zero exit or timeout posts one `⚠️` line to the destination channel
-with the first stderr line (capped at 200 characters) or the timeout note.
-The schedule stays active.
+with the first stderr line (capped at 200 characters) or the timeout
+note, formatted via `texts.failure_notice_format`. The schedule stays
+active. A schedule file with `on_failure: silent` records the failure
+and logs a WARNING but posts nothing; the engine-level `on_failure`
+default applies when the file has no key. Repeated failures with the
+same error line within `failure_notice_cooldown_seconds` are
+suppressed (a changed reason posts immediately).
 
 ### Agent payload
 
@@ -1115,7 +1133,9 @@ result to the destination channel.
   warning names the schedule. An absent or empty `post_from` leaves the
   message unchanged. The value must be a string.
 - **Any other status** (`failed`, `needs-input`, `escalation`, `timeout`,
-  `error`): posts one `⚠️` line naming the status. The schedule stays active.
+  `error`): posts one `⚠️` line naming the status, formatted via
+  `texts.failure_notice_format`. The schedule stays active. The
+  `on_failure` policy and cooldown apply as for command payloads.
 
 The `agent` field defaults to the creating agent. The `instruction` field is required. Prompt and envelope are logged under `~/.sr2/logs/schedules/<agent>/<YYYY-MM-DD>/`.
 

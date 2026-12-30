@@ -564,3 +564,93 @@ async def test_grep_walk_counts_each_dir_once_with_mutual_symlinks(tmp_path) -> 
     assert result.count("needle") == 2
     assert "a/a.txt" in result
     assert "b/b.txt" in result
+
+
+# ---------------------------------------------------------------------------
+# Bounded reads (spc-1221): one huge file must not take the process down
+# ---------------------------------------------------------------------------
+
+
+async def test_grep_skips_file_over_size_limit_and_says_so(tmp_path) -> None:
+    """A file over max_file_bytes is not read; the rest is searched and the
+    result names what was left out."""
+    from spctr.tools.builtins.grep import GrepTool
+
+    (tmp_path / "small.txt").write_text("needle here\n")
+    (tmp_path / "huge.log").write_text("needle " * 100)
+
+    result = await GrepTool(max_file_bytes=100)(pattern="needle", path=str(tmp_path))
+
+    assert "small.txt:1:needle here" in result
+    assert "huge.log:1:" not in result
+    assert "skipped 1 file(s) larger than 100 bytes" in result
+    assert str(tmp_path / "huge.log") in result
+
+
+async def test_grep_size_notice_survives_without_matches(tmp_path) -> None:
+    """No match in what was searched is not a clean 'no matches' when a file
+    was left out."""
+    from spctr.tools.builtins.grep import GrepTool
+
+    (tmp_path / "huge.log").write_text("needle " * 100)
+
+    result = await GrepTool(max_file_bytes=100)(
+        pattern="needle", path=str(tmp_path / "huge.log")
+    )
+
+    assert result.startswith("No matches found.")
+    assert "skipped 1 file(s) larger than 100 bytes" in result
+
+
+async def test_grep_file_at_size_limit_is_searched(tmp_path) -> None:
+    from spctr.tools.builtins.grep import GrepTool
+
+    target = tmp_path / "exact.txt"
+    target.write_text("needle\n")
+
+    result = await GrepTool(max_file_bytes=target.stat().st_size)(
+        pattern="needle", path=str(tmp_path)
+    )
+
+    assert result == f"{target}:1:needle"
+
+
+async def test_grep_size_notice_names_a_few_files_only(tmp_path) -> None:
+    from spctr.tools.builtins.grep import GrepTool
+
+    for i in range(10):
+        (tmp_path / f"huge{i}.log").write_text("x" * 200)
+
+    result = await GrepTool(max_file_bytes=100)(pattern="needle", path=str(tmp_path))
+
+    assert "skipped 10 file(s)" in result
+    assert result.count("huge") == 3
+
+
+async def test_grep_stops_at_time_limit_and_says_so(tmp_path) -> None:
+    """Past max_seconds the walk ends with what was found so far."""
+    from spctr.tools.builtins.grep import GrepTool
+
+    (tmp_path / "a.txt").write_text("needle\n")
+
+    result = await GrepTool(max_seconds=0)(pattern="needle", path=str(tmp_path))
+
+    assert "search stopped after 0 s" in result
+    assert "partial" in result
+
+
+async def test_grep_skips_named_pipe_without_blocking(tmp_path) -> None:
+    """Opening a pipe nobody writes to would hang the search."""
+    import asyncio
+    import os
+
+    from spctr.tools.builtins.grep import GrepTool
+
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / "a.txt").write_text("needle\n")
+
+    result = await asyncio.wait_for(
+        GrepTool()(pattern="needle", path=str(tmp_path)), timeout=10
+    )
+
+    assert result == f"{tmp_path / 'a.txt'}:1:needle"

@@ -444,15 +444,17 @@ class TestZulipEnginePosts:
 
         posts = [(s["type"], s["to"], s["topic"], s["content"]) for s in client.sends]
         # Catch-up runs due rows in (next_run_at, id) order.
+        suffix = f" (store: {store_dir})"
         assert posts == [
             ("stream", 55, "reports", "⚠️ Schedule agent-fail (agent-fail) failed: "
-             "agent dispatch returned status 'failed'"),
+             f"agent dispatch returned status 'failed'{suffix}"),
             ("stream", 55, "reports", final[:2000]),
             ("stream", 55, "reports", final[2000:]),
-            ("stream", 55, "digest", "⚠️ Schedule cmd-default (cmd-default) failed: nope"),
-            ("stream", 55, "ops", "⚠️ Schedule cmd-fail (cmd-fail) failed: boom"),
+            ("stream", 55, "digest",
+             f"⚠️ Schedule cmd-default (cmd-default) failed: nope{suffix}"),
+            ("stream", 55, "ops", f"⚠️ Schedule cmd-fail (cmd-fail) failed: boom{suffix}"),
             ("stream", 55, "ops", "⚠️ Schedule cmd-timeout (cmd-timeout) failed: "
-             "command timed out"),
+             f"command timed out{suffix}"),
         ]
         store = ScheduleStore(store_dir, agent="miranda")
         assert store.get("cmd-ok").last_status == "ok"
@@ -540,11 +542,14 @@ class TestTwoEnginesOneDirectory:
         assert store.claim("z-poll", "discord") is False
         d_bytes = (store_dir / "d-poll.md").read_bytes()
 
+        suffix = f" (store: {store_dir})"
         await zulip._poll_once()
-        assert zulip_sends.posts == [("55", "⚠️ Schedule z-poll (z-poll) failed: z-poll")]
+        assert zulip_sends.posts == [
+            ("55", f"⚠️ Schedule z-poll (z-poll) failed: z-poll{suffix}")]
         assert (store_dir / "d-poll.md").read_bytes() == d_bytes
         await discord._poll_once()
-        assert discord_sends.posts == [("100", "⚠️ Schedule d-poll (d-poll) failed: d-poll")]
+        assert discord_sends.posts == [
+            ("100", f"⚠️ Schedule d-poll (d-poll) failed: d-poll{suffix}")]
         assert len(zulip_sends.posts) == 1
 
         # Catch-up and sentinel recovery at start are scoped too.
@@ -557,7 +562,8 @@ class TestTwoEnginesOneDirectory:
         zulip_sends.posts.clear()
         await zulip.start()
         await zulip.stop()
-        assert zulip_sends.posts == [("55", "⚠️ Schedule z-late (z-late) failed: z-late")]
+        assert zulip_sends.posts == [
+            ("55", f"⚠️ Schedule z-late (z-late) failed: z-late{suffix}")]
         assert store.get("z-stuck").last_error == "recovered from crash"
         assert (store_dir / "d-late.md").read_bytes() == d_late
         assert (store_dir / "d-stuck.md").read_bytes() == d_stuck
@@ -565,9 +571,11 @@ class TestTwoEnginesOneDirectory:
         discord_sends.posts.clear()
         await discord.start()
         await discord.stop()
-        assert discord_sends.posts == [("100", "⚠️ Schedule d-late (d-late) failed: d-late")]
+        assert discord_sends.posts == [
+            ("100", f"⚠️ Schedule d-late (d-late) failed: d-late{suffix}")]
         assert store.get("d-stuck").last_error == "recovered from crash"
-        assert zulip_sends.posts == [("55", "⚠️ Schedule z-late (z-late) failed: z-late")]
+        assert zulip_sends.posts == [
+            ("55", f"⚠️ Schedule z-late (z-late) failed: z-late{suffix}")]
 
 
 # ---------------------------------------------------------------------------
