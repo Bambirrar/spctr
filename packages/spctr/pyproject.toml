@@ -23,6 +23,7 @@ sr2 = { workspace = true }
 
 [project.scripts]
 spctr = "spctr.cli:main"
+spctr-serve = "spctr.interface.serve:main"
 
 [project.entry-points."sr2.tool_providers"]
 spctr_tools = "spctr.providers:SpctrToolProvider"
