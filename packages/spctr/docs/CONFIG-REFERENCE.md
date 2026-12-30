@@ -139,6 +139,23 @@ Built-in tools to register. Each entry:
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
 | `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
+#### REPL message queue
+
+| Field | Default | Template values |
+|---|---|---|
+| `repl_queue_enabled` | `true` | Master switch for the REPL message queue. When `false`, mid-turn submissions reproduce the pre-queue behaviour exactly: nothing is captured, nothing is printed, no queue UI appears. |
+| `repl_queue_preview_len` | `60` | Maximum characters in each queue notice, status, and `/queue` list preview, including the trailing ellipsis. Newlines collapse to spaces before truncation. |
+| `repl_queue_notice` | `queued ({count}) — {preview}` | `{count}`, `{preview}` (truncated to `repl_queue_preview_len` chars, newlines collapsed). Printed when a message is captured mid-turn. |
+| `repl_queue_unavailable` | `busy — slash commands are unavailable until this turn ends` | No template values. Printed when a slash command is submitted mid-turn (FR6: commands are never queued). |
+| `repl_queue_status` | `queued: {count} · next: {preview}` | `{count}`, `{preview}` (of the oldest queued message). Shown at the prompt when the queue is non-empty; an empty queue renders nothing. |
+| `repl_queue_list_header` | `Queued messages ({count}):` | `{count}`. Header line of the `/queue` listing. |
+| `repl_queue_list_item` | `  {index}. {preview}` | `{index}` (1-based, FIFO order), `{preview}`. One row per queued message in `/queue`. |
+| `repl_queue_cleared` | `Queue cleared ({count} discarded).` | `{count}`. Confirmation printed by `/queue clear`. |
+| `repl_queue_empty` | `Queue is empty.` | No template values. Printed by `/queue` when nothing is queued. |
+| `repl_queue_disabled` | `Queue is disabled (repl_queue_enabled: false).` | No template values. Printed by `/queue` when the queue is switched off. |
+| `repl_queue_help` | `list queued messages (typed while a turn is active)` | No template values. Description shown after `/queue` in `/help`. |
+| `repl_queue_clear_help` | `discard all queued messages` | No template values. Description shown after `/queue clear` in `/help`. |
+
 ### `agent.mcp_servers` (list[McpServerConfig])
 
 External MCP (Model Context Protocol) servers to connect at startup. Tools from these servers are registered alongside built-in tools.
@@ -729,11 +746,12 @@ zulip:
   stop_turn_message: "⏹ stopped"
   stop_idle_message: "nothing running"
   model_none_message: "No models are configured."
-  model_list_message: "Available models: {names}"
+  model_list_message: "Available models: {names} (active: {active})"
   model_unknown_message: "Unknown model '{name}'. Available: {names}"
   model_switched_message: "Switched to model '{name}'."
   model_temporary_message: "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
   model_save_failed_message: "Could not save the model selection. Model unchanged."
+  model_active_marker: " ← active"
 ```
 
 | Field | Type | Default | Description |
@@ -773,11 +791,12 @@ zulip:
 | `stop_turn_message` | str | `"⏹ stopped"` | Stream mode: reply to `!stop` after cancelling this topic's running turn and queued turns. Direct mode ignores it |
 | `stop_idle_message` | str | `"nothing running"` | Stream mode: reply to `!stop` when this topic has no running turn. Direct mode ignores it |
 | `model_none_message` | str | `"No models are configured."` | Reply to `!model` when the agent config declares no model profiles |
-| `model_list_message` | str | `"Available models: {names}"` | Reply to a bare `!model`; `{names}` is the comma-separated profile names in declaration order |
+| `model_list_message` | str | `"Available models: {names} (active: {active})"` | Reply to a bare `!model`; `{names}` is the comma-separated profile names in declaration order with the active one carrying `model_active_marker`, and `{active}` is the profile in force (after an in-process `!model` switch). A template that omits `{active}` still renders |
 | `model_unknown_message` | str | `"Unknown model '{name}'. Available: {names}"` | Reply to `!model <name>` when no profile has that name; `{name}` is the requested name and `{names}` the profile list |
 | `model_switched_message` | str | `"Switched to model '{name}'."` | Reply after `!model <name>` switches the active profile; `{name}` is the new profile |
 | `model_temporary_message` | str | `"SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."` | Appended when no pointer path is configured. The switch applies across topics until restart. |
 | `model_save_failed_message` | str | `"Could not save the model selection. Model unchanged."` | A configured pointer could not be replaced. Use a writable directory for the agent's `SR2_ACTIVE_MODEL_FILE`. On startup the CLI reads the saved profile. |
+| `model_active_marker` | str | `" ← active"` | Text appended to the active profile's name in a bare `!model` listing. The switch, unknown and none replies never carry it |
 
 For direct mode, replace the Zulip block with a minimal configuration like this example, substituting the intended human's user ID for `8`:
 

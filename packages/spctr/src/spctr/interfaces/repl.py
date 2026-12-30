@@ -88,6 +88,18 @@ _RESUME_SNAPSHOT_LIMIT = 200
 # Reserved argument words of /resume: navigation, never session-id lookups.
 _RESUME_NAV: frozenset[str] = frozenset({"more", "back"})
 
+def _queue_preview(text: str, limit: int) -> str:
+    """Compact one-line preview of a queued message.
+
+    Newlines collapse to spaces so the preview always fits one console line;
+    the result is truncated to *limit* characters with an ellipsis.  The REPL
+    call sites pass ``repl_queue_preview_len`` from the agent config.
+    """
+    flat = " ".join(text.split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1] + "…"
+
 _HELP = """\
 Commands:
   /quit     — exit the REPL
@@ -102,6 +114,8 @@ Commands:
   /resume [| <idx> | <session-id>]  — list archived sessions, or take one over
   /resume more | /resume back  — page through the last /resume listing
   /model [name]  — list models, or switch the active one
+  /queue        — {repl_queue_help}
+  /queue clear  — {repl_queue_clear_help}
 
 Multiline input: Enter sends the message, Shift+Enter (or Alt+Enter) adds a
 newline.  Shift+Enter only reaches the REPL if your terminal is set to send a
@@ -125,6 +139,8 @@ _COMMANDS = [
     "/resume more",
     "/resume back",
     "/model",
+    "/queue",
+    "/queue clear",
 ]
 
 # Message backgrounds for scrollback (spctr-29, FR1-2/FR4): the operator's
@@ -834,6 +850,29 @@ def render_change_model_command(
     return ([(f"[green]Switched to {arg}.[/green]", ""), (note, "dim")], arg)
 
 
+# Sentinel returned by _prompt_or_interrupt when the real terminal turns a
+# mid-turn Ctrl-C into a KeyboardInterrupt inside the prompt task.
+_PROMPT_INTERRUPTED = object()
+
+
+async def _prompt_or_interrupt(session: "PromptSession"):
+    """Await one mid-turn prompt, converting a prompt-delivered Ctrl-C.
+
+    On a real terminal the mid-turn prompt owns the tty in raw mode
+    (prompt_toolkit's vt100 input clears ISIG) and converts Ctrl-C into a
+    KeyboardInterrupt raised inside this task.  asyncio re-raises
+    KeyboardInterrupt out of a task straight into the event loop — which dies
+    before any ``except`` in the caller can run (spctr-79) — so the
+    conversion must happen here, inside the task: the sentinel lets
+    ``_run_turn_with_queue`` cancel the turn through the same path the SIGINT
+    handler uses.  EOFError and every other exception propagate unchanged.
+    """
+    try:
+        return await session.prompt_async()
+    except KeyboardInterrupt:
+        return _PROMPT_INTERRUPTED
+
+
 class REPLInterface:
     """Interactive terminal REPL backed by prompt_toolkit + Rich."""
 
@@ -855,6 +894,9 @@ class REPLInterface:
         self._listing: list = []
         # 0-based page in view within self._listing (FR 14).
         self._listing_page: int = 0
+        # spctr-28: in-process FIFO of messages submitted while a turn is
+        # active.  Not persisted; drained after each turn completes.
+        self._queue: list[str] = []
 
     # ------------------------------------------------------------------
     # Interface protocol
@@ -912,6 +954,11 @@ class REPLInterface:
         # raw makes the proxy use write_raw, preserving the escape sequences.
         with patch_stdout(raw=True):
             while self._running:
+                # spctr-28 FR3: show the queue one-liner at the prompt when
+                # non-empty; an empty queue renders nothing.
+                if self._queue and self._queue_enabled(agent):
+                    self.console.print(self._queue_status_line(agent))
+
                 # prompt_async is a real coroutine — await it directly so the event
                 # loop stays free and stop() can interrupt between turns.  (Do NOT
                 # wrap in asyncio.to_thread: that would freeze Ctrl-C handling.)
@@ -941,9 +988,132 @@ class REPLInterface:
                     # No echo: the styled prompt_toolkit input line itself is the
                     # persisted user message (spctr-34) — printing one here would
                     # duplicate it.  Agent output lands after it via _run_turn.
-                    await self._run_turn(agent, text)
+                    if self._queue_enabled(agent):
+                        await self._run_turn_with_queue(agent, text, session)
+                    else:
+                        await self._run_turn(agent, text)
 
             self.console.print("[dim]Bye.[/dim]")
+
+    # ------------------------------------------------------------------
+    # Message queue (spctr-28)
+    # ------------------------------------------------------------------
+
+    def _queue_enabled(self, agent: "Agent") -> bool:
+        """True when the REPL message queue is switched on in config."""
+        config = getattr(agent, "config", None)
+        return bool(getattr(config, "repl_queue_enabled", True))
+
+    def _queue_preview(self, agent: "Agent", text: str) -> str:
+        """Preview a queued message using the configured length limit."""
+        return _queue_preview(text, agent.config.repl_queue_preview_len)
+
+    def _enqueue(self, agent: "Agent", text: str) -> None:
+        """Capture a mid-turn submission into the FIFO and print the notice."""
+        self._queue.append(text)
+        config = agent.config
+        self.console.print(
+            f"[dim]{config.repl_queue_notice.format(count=len(self._queue), preview=self._queue_preview(agent, text))}[/dim]"
+        )
+
+    def _queue_status_line(self, agent: "Agent") -> str:
+        """One-line prompt status: count + oldest message's preview."""
+        config = agent.config
+        return config.repl_queue_status.format(
+            count=len(self._queue), preview=self._queue_preview(agent, self._queue[0])
+        )
+
+    async def _run_turn_with_queue(
+        self, agent: "Agent", text: str, session: "PromptSession"
+    ) -> None:
+        """Run one turn while racing a mid-turn prompt for queued input.
+
+        prompt_toolkit owns the keyboard only while prompting, so during an
+        active turn we run a prompt task alongside the turn task.  A line
+        submitted before the turn finishes is captured into the FIFO (FR1);
+        a slash command is reported unavailable (FR6).  When the turn ends,
+        the pending prompt is cancelled and the queue drains FIFO through
+        the normal ``_run_turn`` path (FR2).
+        """
+        turn_task = asyncio.create_task(self._run_turn(agent, text))
+        eof_requested = False
+
+        while not turn_task.done():
+            # The wrapper (spctr-79) converts a prompt-delivered Ctrl-C into
+            # the sentinel inside the task, so it can never escape into the
+            # event loop and kill the process.
+            prompt_task = asyncio.create_task(_prompt_or_interrupt(session))
+            done, _pending = await asyncio.wait(
+                {turn_task, prompt_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if prompt_task in done:
+                # The user submitted something while the turn was active.
+                try:
+                    submitted = prompt_task.result()
+                except EOFError:
+                    # Ctrl-D mid-turn: let the active turn finish, then exit.
+                    eof_requested = True
+                    break
+                except KeyboardInterrupt:
+                    # Defensive fallback for an interrupt delivered outside
+                    # the wrapped prompt task (e.g. a raw session coroutine):
+                    # stop the turn exactly as the sentinel path does.
+                    # Unreachable while the mid-turn prompt goes through
+                    # _prompt_or_interrupt.
+                    self.console.print("[dim]^C[/dim]")
+                    turn_task.cancel()
+                    break
+
+                if submitted is _PROMPT_INTERRUPTED:
+                    # Ctrl-C mid-turn: the prompt task converted it to the
+                    # sentinel.  Fall through to the shared turn cancellation
+                    # below (which prints "Turn stopped." and commits partial
+                    # text), then the FIFO drain still runs any queued
+                    # messages — the queue is never lost (spctr-79).
+                    self.console.print("[dim]^C[/dim]")
+                    break
+
+                if not submitted or not submitted.strip():
+                    continue
+                stripped = submitted.strip()
+                if stripped.startswith("/"):
+                    # FR6: slash commands are never queued mid-turn.
+                    self.console.print(
+                        f"[yellow]{agent.config.repl_queue_unavailable}[/yellow]"
+                    )
+                else:
+                    self._enqueue(agent, submitted)
+                continue
+
+            # The turn finished first: cancel the pending prompt so the
+            # main loop can re-prompt cleanly.
+            prompt_task.cancel()
+            try:
+                await prompt_task
+            except asyncio.CancelledError:
+                pass
+            break
+
+        if not turn_task.done():
+            # Interrupt or EOF mid-turn: cancel the turn, then honour it.
+            turn_task.cancel()
+        await turn_task
+
+        # FR2: drain the queue FIFO, each as a full sequential turn through
+        # the normal path, with no prompt gap between them.  This runs even
+        # when EOF was requested mid-turn — a queued message is never lost
+        # silently (FR4).
+        while self._queue and self._running:
+            next_text = self._queue.pop(0)
+            # Match current-main turn behavior: prompt_toolkit's submitted
+            # input row is the user message; do not add a separate You: echo.
+            await self._run_turn(agent, next_text)
+
+        if eof_requested:
+            self._running = False
+            return
 
     # ------------------------------------------------------------------
     # Cancellable turn
@@ -1297,7 +1467,7 @@ class REPLInterface:
             "/quit": self._cmd_quit,
             "/exit": self._cmd_exit,
             "/new": lambda a: self._cmd_reset(agent),
-            "/help": self._cmd_help,
+            "/help": lambda a: self._cmd_help(agent, a),
             "/tools": lambda a: self._cmd_tools(agent),
             "/history": lambda a: self._cmd_history(agent),
             "/context": lambda a: self._cmd_context(agent),
@@ -1305,6 +1475,7 @@ class REPLInterface:
             "/load": lambda a: self._cmd_load(agent, arg),
             "/resume": lambda a: self._cmd_resume(agent, arg),
             "/model": lambda a: self._cmd_change_model(agent, arg),
+            "/queue": lambda a: self._cmd_queue(agent, arg),
         }
         handler = handlers.get(cmd)
         if handler is None:
@@ -1317,6 +1488,32 @@ class REPLInterface:
 
     async def _cmd_exit(self, _arg: str | None) -> None:
         self._running = False
+
+    async def _cmd_queue(self, agent: "Agent", arg: str | None) -> None:
+        """Handle /queue — list queued messages, or /queue clear to empty."""
+        config = agent.config
+        if not self._queue_enabled(agent):
+            self.console.print(f"[dim]{config.repl_queue_disabled}[/dim]")
+            return
+        if arg and arg.strip().lower() == "clear":
+            count = len(self._queue)
+            self._queue.clear()
+            self.console.print(
+                f"[yellow]{config.repl_queue_cleared.format(count=count)}[/yellow]"
+            )
+            return
+        if not self._queue:
+            self.console.print(f"[dim]{config.repl_queue_empty}[/dim]")
+            return
+        self.console.print(
+            f"[bold]{config.repl_queue_list_header.format(count=len(self._queue))}[/bold]"
+        )
+        for index, item in enumerate(self._queue, start=1):
+            self.console.print(
+                config.repl_queue_list_item.format(
+                    index=index, preview=self._queue_preview(agent, item)
+                )
+            )
 
     async def _cmd_reset(self, agent: "Agent") -> None:
         # A key matching <name>-repl-\d{8}-\d{6} is this interface's own
@@ -1354,9 +1551,15 @@ class REPLInterface:
         self._listing_page = 0
         self.console.print("[green]New session started[/green]")
 
-    async def _cmd_help(self, _arg: str | None) -> None:
+    async def _cmd_help(self, agent: "Agent", _arg: str | None) -> None:
+        config = agent.config
         for line in _HELP.splitlines():
-            self.console.print(line)
+            self.console.print(
+                line.format(
+                    repl_queue_help=config.repl_queue_help,
+                    repl_queue_clear_help=config.repl_queue_clear_help,
+                )
+            )
 
     async def _cmd_tools(self, agent: "Agent") -> None:
         names = agent.registry.list_names()

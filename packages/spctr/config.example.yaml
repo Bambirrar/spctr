@@ -130,6 +130,22 @@ repl_handoff_end: "← {agent} · {status} · {duration}"
 repl_handoff_stop: "⏹ Stopping {agent}…"
 repl_handoff_indicator: "{agent} running · {frame_id} · {elapsed}"
 
+# REPL message queue (spctr-28): capture follow-ups typed while a turn is
+# active, run them FIFO after the active turn.
+repl_queue_enabled: true
+# Maximum characters in queue notice/status/list previews, including ellipsis.
+repl_queue_preview_len: 60
+repl_queue_notice: "queued ({count}) — {preview}"
+repl_queue_unavailable: "busy — slash commands are unavailable until this turn ends"
+repl_queue_status: "queued: {count} · next: {preview}"
+repl_queue_list_header: "Queued messages ({count}):"
+repl_queue_list_item: "  {index}. {preview}"
+repl_queue_cleared: "Queue cleared ({count} discarded)."
+repl_queue_empty: "Queue is empty."
+repl_queue_disabled: "Queue is disabled (repl_queue_enabled: false)."
+repl_queue_help: "list queued messages (typed while a turn is active)"
+repl_queue_clear_help: "discard all queued messages"
+
 # LLM endpoints. "default" is required. Additional named endpoints are optional.
 models:
   default:
@@ -167,6 +183,32 @@ pipeline:
       resolvers: []
       tool_providers:
         - type: spctr_tools
+
+    # Opt-in prompt gating (spctr-146): start each turn with zero tools and
+    # skills and let a selector model enable the relevant ones per prompt.
+    # Uncomment these two layers to replace the plain tools layer above.
+    # The plain skill_catalog resolver and the load_skill tool stay enabled
+    # as the safety net.
+    # - name: gated_tools
+    #   target: tools
+    #   resolvers: []
+    #   tool_providers:
+    #     - type: tool_gate
+    #       config:
+    #         model: default              # selector model key in deps.llm
+    #         confidence_threshold: 0.5   # below → available-not-enabled notice
+    #         max_injected: 4             # cap on enabled tool schemas
+    #         always_on: [load_skill]     # never gated
+    #         metrics: true               # JSONL selection log per session
+    # - name: gated_skills
+    #   target: system
+    #   resolvers:
+    #     - type: skill_gate
+    #       config:
+    #         model: default
+    #         confidence_threshold: 0.5   # below → description-only shortlist
+    #         max_injected: 4             # cap on injected skill contents
+    #         metrics: true
 
     # Conversation history layer
     - name: conversation
@@ -273,11 +315,12 @@ pipeline:
 #   stop_turn_message: "⏹ stopped"
 #   stop_idle_message: "nothing running"
 #   model_none_message: "No models are configured."
-#   model_list_message: "Available models: {names}"
+#   model_list_message: "Available models: {names} (active: {active})"   # {names} marks the active profile, {active} is it
 #   model_unknown_message: "Unknown model '{name}'. Available: {names}"
 #   model_switched_message: "Switched to model '{name}'."
 #   model_temporary_message: "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
 #   model_save_failed_message: "Could not save the model selection. Model unchanged."
+#   model_active_marker: " ← active"     # appended to the active name in a bare listing
 
 # Direct-mode alternative: replace the Zulip block above; --interface zulip selects it.
 # Example peer 8 is a placeholder: use the intended human's user ID.

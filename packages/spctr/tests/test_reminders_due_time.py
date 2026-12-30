@@ -22,7 +22,6 @@ under tmp_path — never ``~/.sr2`` live state.
 """
 from __future__ import annotations
 
-import asyncio
 import inspect
 import sqlite3
 import sys
@@ -53,6 +52,7 @@ from spctr.reminders.tool import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from reminders_loop_support import _settle  # noqa: E402
 from reminders_turn_support import _in_turn  # noqa: E402
 
 TZ = ZoneInfo("America/Phoenix")
@@ -153,8 +153,7 @@ async def _poll(store: ReminderStore, send, moments) -> None:
     for moment in moments:
         loop = _loop(store, send, now=moment)
         await loop.start()
-        for _ in range(3):
-            await asyncio.sleep(0.02)
+        await _settle(loop)
         await loop.stop()
 
 
