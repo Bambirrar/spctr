@@ -1000,7 +1000,9 @@ frontmatter has no usable destination; empty (the default) means the
 engine logs the invalid file at ERROR without posting. `on_failure` is
 the default failure-notice policy for schedules whose file carries no
 `on_failure` key: `notify` (the default) posts a failure notice,
-`silent` records the failure and logs a WARNING but posts nothing.
+`silent` records the failure and logs a WARNING but posts nothing. An
+explicit file-level `on_failure: notify` posts even when the engine-level
+policy is `silent`; an explicit `on_failure: silent` always suppresses.
 `failure_notice_cooldown_seconds` is the per-schedule cooldown for the
 failure notice: a repeated failure carrying the same one-line error
 inside the cooldown is suppressed; 0 disables the cooldown. The

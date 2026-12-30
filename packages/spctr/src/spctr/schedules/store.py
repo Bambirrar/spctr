@@ -134,6 +134,11 @@ class Schedule:
     # FR 54: failure-notice policy for a failed occurrence — ``notify``
     # (default) posts, ``silent`` records and logs but posts nothing.
     on_failure: str = "notify"
+    # Whether the file carried an explicit ``on_failure`` key.  The public
+    # policy value stays ``notify`` when the key is absent (FR 54), but the
+    # engine must distinguish that omission from an explicit ``notify``:
+    # only an omitted key inherits the engine-level policy.
+    on_failure_explicit: bool = False
 
 
 class Destination(Protocol):
@@ -530,6 +535,7 @@ class ScheduleStore:
         on_miss = data.get("on_miss", "run_late")
         if on_miss not in ("run_late", "skip"):
             return None, f"unknown on_miss {on_miss!r}", None
+        on_failure_explicit = "on_failure" in data
         on_failure = data.get("on_failure", "notify")
         if on_failure not in ("notify", "silent"):
             return None, f"unknown on_failure {on_failure!r}", None
@@ -576,6 +582,7 @@ class ScheduleStore:
             payload=_payload_json(payload_type, data, doc["body"], self._agent),
             on_miss=str(on_miss),
             on_failure=str(on_failure),
+            on_failure_explicit=on_failure_explicit,
             next_run_at=next_run_at,
             last_run_at=last_run_at,
             created_at=created_at or next_run_at,
@@ -617,9 +624,9 @@ class ScheduleStore:
             type=row.payload_type,
             on_miss=row.on_miss,
         )
-        if row.on_failure != "notify":
-            # FR 54: the key renders only when it differs from the
-            # default, so a file without it round-trips unchanged.
+        if row.on_failure != "notify" or row.on_failure_explicit:
+            # FR 54: an explicit key renders even when its value is the
+            # public default ``notify``; an omitted key stays omitted.
             values["on_failure"] = row.on_failure
         if row.dest_channel_id:
             # FR37/FR38: tool-created files write the resolved ID string

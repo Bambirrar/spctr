@@ -559,14 +559,16 @@ class ScheduleEngine:
         """
         label_part = f" ({sched.label})" if sched.label else ""
         error = error_line[:200]
-        # FR 54: a row whose on_failure equals the dataclass default
-        # ("notify") may carry no explicit file key — the store
-        # materializes the default — so it inherits the engine policy.
-        # An explicit "silent" file key always wins over the engine.
-        row_policy = getattr(sched, "on_failure", "notify")
-        policy = (
-            self._on_failure if row_policy == "notify" else row_policy
-        )
+        # FR 54: only a file with no explicit ``on_failure`` key inherits
+        # the engine policy.  The store keeps the public value at its
+        # ``notify`` default for an omitted key and records key presence
+        # separately, so an explicit ``notify`` still posts under an
+        # engine-level ``silent`` while explicit ``silent`` always wins.
+        row_policy = getattr(sched, "on_failure", self._on_failure)
+        if not getattr(sched, "on_failure_explicit", False):
+            policy = self._on_failure
+        else:
+            policy = row_policy
         if policy == "silent":
             logger.warning(
                 "schedule failure (silent): agent=%s id=%s error=%s",

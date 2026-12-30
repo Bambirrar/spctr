@@ -23,7 +23,7 @@ agent:
   #   agent_timeout_seconds: 600.0
   #   zulip_topic: schedules
   #   # invalid_notice_channel_id: ""   # fallback channel for invalid-file notices (empty: log only)
-  #   # on_failure: notify               # default failure policy: notify|silent
+  #   # on_failure: notify               # default for files with no on_failure key: notify|silent
   #   # failure_notice_cooldown_seconds: 3600.0  # per-schedule cooldown (0 = off)
   #   # store_path: ~/.sr2/state/{agent}/schedules/
   #   # Every string the schedule tool shows or advertises (spc-1097);
