@@ -7,6 +7,12 @@ anchored to that turn's ``user_input`` event. The other gate reads the
 cache, so the selection is stable across a turn's repeated firings and
 re-runs on each new user input. A failed or unparseable selector call
 fails open (the gate is an optimization, not a dependency).
+
+The selector's model-facing system prompt is the shared ``selector_prompt``
+config key (spctr-157): each gate's runtime holds its own copy, and the
+gate that fires first on a turn sends its configured prompt — set the same
+value on both gates to make it deterministic. The default is the original
+hardcoded text.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ _DEFAULT_THRESHOLD = 0.5
 _DEFAULT_MAX_INJECTED = 4
 _PROMPT_EXCERPT_CHARS = 200
 
+# Default value of the gate config's ``selector_prompt`` key.
 _SELECTOR_SYSTEM = (
     "You gate tools and skills for one turn of an agent conversation. "
     "Pick the manifest entries that are useful for the user prompt. "
@@ -165,6 +172,11 @@ class GateRuntime:
         self.gate_name = gate_name
         self.threshold = float(config.get("confidence_threshold", _DEFAULT_THRESHOLD))
         self.max_injected = int(config.get("max_injected", _DEFAULT_MAX_INJECTED))
+        self._selector_system = config.get("selector_prompt", _SELECTOR_SYSTEM)
+        if not isinstance(self._selector_system, str) or not self._selector_system.strip():
+            raise ValueError(
+                f"gate '{gate_name}' selector_prompt must be a nonempty string."
+            )
         self._deps = deps
         self._llm = _resolve_selector_llm(gate_name, config, deps)
         self._sink: SelectionMetrics | None = (
@@ -204,7 +216,7 @@ class GateRuntime:
         try:
             response = await self._llm.complete(
                 CompletionRequest(
-                    system=[TextBlock(text=_SELECTOR_SYSTEM)],
+                    system=[TextBlock(text=self._selector_system)],
                     messages=[
                         Message(
                             role="user",

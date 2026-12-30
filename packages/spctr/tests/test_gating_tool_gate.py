@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from spctr.gating.tool_gate import _DEFAULT_NOTICE_TEXT
 from tests.test_gating_core import (
     FakeSelectorLLM,
     FakeToolSource,
@@ -81,3 +82,56 @@ class TestToolGate:
         turn_start = turn_events()[0]
         assert await gate.provide([turn_start]) == []
         assert gate.execution_count == 1
+
+
+class TestNoticeTextConfig:
+    """spctr-157: the injected notice text is a config key."""
+
+    async def test_default_notice_text_is_the_original_constant(self):
+        llm = FakeSelectorLLM(
+            selection_payload({"name": "t1", "kind": "tool", "confidence": 0.5})
+        )
+        gate = _gate(llm)
+        defs = await gate.provide(turn_events())
+        notice = next(d for d in defs if d.name == "available_tools")
+        assert notice.description == _DEFAULT_NOTICE_TEXT.format(names="t1")
+
+    async def test_custom_notice_text_is_rendered_with_names(self):
+        llm = FakeSelectorLLM(
+            selection_payload(
+                {"name": "t1", "kind": "tool", "confidence": 0.5},
+                {"name": "t2", "kind": "tool", "confidence": 0.4},
+            )
+        )
+        gate = make_tool_gate(
+            make_deps(
+                llm,
+                session_id="notice-custom",
+                tool_source=FakeToolSource(tool_def("t1", "First"), tool_def("t2", "Second")),
+            ),
+            config={"confidence_threshold": 0.9, "notice_text": "Hidden tools: {names}."},
+        )
+        defs = await gate.provide(turn_events())
+        notice = next(d for d in defs if d.name == "available_tools")
+        assert notice.description == "Hidden tools: t1, t2."
+
+    def test_empty_notice_text_is_rejected(self):
+        with pytest.raises(ValueError, match="notice_text"):
+            make_tool_gate(
+                make_deps(FakeSelectorLLM(), session_id="notice-empty", tool_source=FakeToolSource(tool_def("t1"))),
+                config={"notice_text": "  "},
+            )
+
+    def test_non_string_notice_text_is_rejected(self):
+        with pytest.raises(ValueError, match="notice_text"):
+            make_tool_gate(
+                make_deps(FakeSelectorLLM(), session_id="notice-type", tool_source=FakeToolSource(tool_def("t1"))),
+                config={"notice_text": None},
+            )
+
+    def test_notice_text_with_bad_placeholder_is_rejected(self):
+        with pytest.raises(ValueError, match=r"\{names\}"):
+            make_tool_gate(
+                make_deps(FakeSelectorLLM(), session_id="notice-bad", tool_source=FakeToolSource(tool_def("t1"))),
+                config={"notice_text": "Unknown placeholder {oops}."},
+            )

@@ -12,7 +12,7 @@ from sr2.pipeline.events import Event, EventPhase
 from sr2.protocols.llm import CompletionResponse
 
 from spctr.gating.core import reset_shared_state
-from spctr.gating.core import _build_manifest, _parse_selection
+from spctr.gating.core import _SELECTOR_SYSTEM, _build_manifest, _parse_selection
 from spctr.gating.skill_gate import SkillGateResolver
 from spctr.gating.tool_gate import ToolGateProvider
 
@@ -264,3 +264,44 @@ class TestSharedSelection:
         await tool_gate.provide(turn_events("same words"))
         await tool_gate.provide(turn_events("same words"))
         assert llm.calls == 2
+
+
+# ---------------------------------------------------------------------------
+# spctr-157 — selector_prompt config key
+# ---------------------------------------------------------------------------
+
+
+class TestSelectorPromptConfig:
+    async def test_default_prompt_is_the_original_constant(self):
+        """No selector_prompt key → the selector call carries the original text."""
+        llm = FakeSelectorLLM(selection_payload(T1))
+        gate = make_skill_gate(
+            make_deps(llm, session_id="sp-1", skill_catalog=[("alpha", "Does alpha things")]),
+        )
+        await gate.resolve(turn_events())
+        assert llm.requests[0].system[0].text == _SELECTOR_SYSTEM
+
+    async def test_custom_prompt_reaches_the_selector_call(self):
+        """A configured selector_prompt replaces the default system prompt."""
+        llm = FakeSelectorLLM(selection_payload(T1))
+        gate = make_skill_gate(
+            make_deps(llm, session_id="sp-2", skill_catalog=[("alpha", "Does alpha things")]),
+            config={"selector_prompt": "Custom selection policy."},
+        )
+        await gate.resolve(turn_events())
+        assert llm.calls == 1
+        assert llm.requests[0].system[0].text == "Custom selection policy."
+
+    async def test_whitespace_prompt_is_rejected(self):
+        with pytest.raises(ValueError, match="selector_prompt"):
+            make_skill_gate(
+                make_deps(FakeSelectorLLM(), session_id="sp-3"),
+                config={"selector_prompt": "   "},
+            )
+
+    async def test_non_string_prompt_is_rejected(self):
+        with pytest.raises(ValueError, match="selector_prompt"):
+            make_skill_gate(
+                make_deps(FakeSelectorLLM(), session_id="sp-4"),
+                config={"selector_prompt": 7},
+            )
