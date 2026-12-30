@@ -412,6 +412,8 @@ class SpctrConfig(BaseModel):
     repl_handoff_stop: str = "⏹ Stopping {agent}…"
     # spctr-44: persistent line in the streaming frame while a handoff runs.
     repl_handoff_indicator: str = "{agent} running · {frame_id} · {elapsed}"
+    # spctr-156: one transient line while a sent message waits for output.
+    repl_waiting_indicator: str = "sent {time} · {agent} is working… {elapsed}"
     # spctr-28: REPL message queue — capture follow-ups typed mid-turn.
     repl_queue_enabled: bool = True
     repl_queue_preview_len: int = 60

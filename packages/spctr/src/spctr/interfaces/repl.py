@@ -735,6 +735,22 @@ def _format_handoff_duration(duration_s: float) -> str:
     return f"{minutes}m {seconds}s"
 
 
+def render_waiting_indicator(
+    agent: str,
+    sent_at: datetime,
+    elapsed_s: float,
+    template: str | None = None,
+) -> str:
+    """The transient line shown while a sent message waits for output."""
+    if template is None:
+        template = _handoff_template("repl_waiting_indicator")
+    return template.format(
+        agent=agent,
+        time=sent_at.astimezone().strftime("%H:%M"),
+        elapsed=f"{max(0, int(elapsed_s))}s",
+    )
+
+
 @dataclass
 class _HandoffState:
     """Mutable per-handoff bookkeeping for one running indicator (spctr-59).
@@ -1242,8 +1258,27 @@ class REPLInterface:
         # an ordinary turn never sees it and renders byte-identically (AC3).
         # spctr-59 F2: private state, never the event object itself.
         handoff: _HandoffState | None = None
+        waiting = {
+            "sent_at": datetime.now().astimezone(),
+            "started_at": self._monotonic(),
+            "active": True,
+        }
 
         from rich.live import Live
+
+        def _waiting_indicator() -> str:
+            config = getattr(agent, "config", None)
+            template = getattr(config, "repl_waiting_indicator", None)
+            # Lightweight test doubles may not model the new config field;
+            # real SpctrConfig values are always strings.
+            if not isinstance(template, str):
+                template = None
+            return render_waiting_indicator(
+                _agent_name(agent),
+                waiting["sent_at"],
+                self._monotonic() - waiting["started_at"],
+                template,
+            )
 
         def _handoff_indicator() -> str:
             """The running handoff's line, elapsed computed at draw time."""
@@ -1266,6 +1301,12 @@ class REPLInterface:
             max_rows = max(3, size.height - 4)
 
             out = Text()
+            # One transient line from submission until the first agent output
+            # (spctr-156).  It shares the existing transient Live frame, so
+            # its erase leaves no scrollback copy and no refresh rate changes.
+            if waiting["active"]:
+                out.append(_waiting_indicator(), style="dim")
+                out.append("\n")
             # The persistent running-handoff line stays at the top of the
             # frame so the running agent is visible at any moment (spctr-44).
             if handoff is not None:
@@ -1339,7 +1380,12 @@ class REPLInterface:
             live.update(_frame())
             live.refresh()
 
-        with Live(_frame(), console=self.console, transient=True) as live:
+        with Live(
+            _frame(),
+            console=self.console,
+            transient=True,
+            get_renderable=_frame,
+        ) as live:
             loop = asyncio.get_running_loop()
             previous_winch = signal.getsignal(signal.SIGWINCH)
             winch_installed = False
@@ -1350,6 +1396,9 @@ class REPLInterface:
                 pass
             try:
                 async for ev in agent.stream_message(text):
+                    # The first output event replaces the waiting line before
+                    # anything from the turn is drawn (spctr-156 AC2).
+                    waiting["active"] = False
                     if isinstance(ev, AgentHandoffStart):
                         _commit(live)
                         self.console.print(render_handoff_start(
@@ -1423,12 +1472,18 @@ class REPLInterface:
                 # Ctrl-C stopped this turn (see _run_turn): commit whatever
                 # already streamed so scrollback keeps the partial answer,
                 # then unwind.
+                waiting["active"] = False
                 _commit(live)
                 raise
             except Exception as exc:
                 stream_exc = exc
+                if waiting["active"]:
+                    waiting["active"] = False
+                    live.update(_frame())
+                    live.refresh()
                 self.console.print(f"[red]Stream error: {exc}[/red]")
             finally:
+                waiting["active"] = False
                 # Remove before the final commit so a resize landing between
                 # the last frame erase and the footer print cannot redraw a
                 # frame that is about to be erased anyway.

@@ -130,6 +130,10 @@ repl_handoff_end: "← {agent} · {status} · {duration}"
 repl_handoff_stop: "⏹ Stopping {agent}…"
 repl_handoff_indicator: "{agent} running · {frame_id} · {elapsed}"
 
+# REPL line shown from message submission until the agent's first output.
+# {time} is machine-local HH:MM; {elapsed} is whole seconds since the turn began.
+repl_waiting_indicator: "sent {time} · {agent} is working… {elapsed}"
+
 # REPL message queue (spctr-28): capture follow-ups typed while a turn is
 # active, run them FIFO after the active turn.
 repl_queue_enabled: true

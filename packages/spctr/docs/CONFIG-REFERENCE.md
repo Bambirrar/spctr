@@ -139,6 +139,12 @@ Built-in tools to register. Each entry:
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
 | `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
+#### REPL waiting message indicator
+
+| Field | Default | Template values |
+|---|---|---|
+| `repl_waiting_indicator` | `sent {time} · {agent} is working… {elapsed}` | `{time}` as machine-local `HH:MM` when the turn started; `{agent}` display name; `{elapsed}` as whole seconds since the turn started. Shown as one transient line in the REPL live area from submission until the agent's first output, then erased without entering scrollback. |
+
 #### REPL message queue
 
 | Field | Default | Template values |
