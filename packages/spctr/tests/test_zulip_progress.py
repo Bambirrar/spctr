@@ -411,3 +411,26 @@ async def test_spctr150_r6_foreign_tool_events_add_no_break(monkeypatch):
          (0.0, _delta(" and B"))],
     )
     assert _patches(log)[-1] == "A and B"
+
+
+async def test_spctr150_r7_configured_separator_used_verbatim(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A.")), (0.0, _start()), (0.0, _delta("B."))],
+        paragraph_separator="--",
+    )
+    assert _patches(log)[-1] == "A.--B."
+
+
+async def test_spctr150_r8_progress_body_after_interruption(monkeypatch):
+    """AC5: the live progress message itself reads "A.\n\nB." after
+    text, tool call, text — not only the final answer edit. The clock
+    advances past the edit interval so the post-interruption text render
+    is dispatched as a live progress edit."""
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A.")), (0.0, _start()), (2.0, _delta("B."))],
+    )
+    patches = _patches(log)
+    assert patches[-2] == f"{LS_START_LINE}\n\nA.\n\nB...."
+    assert patches[-1] == "A.\n\nB."

@@ -1942,7 +1942,7 @@ class ZulipInterface:
             # working reply; the record lets a later startup mark it died
             # if this process exits before the finally below runs.
             self._crash_record_turn(placeholder_id, topic)
-            parts = ResponseParts()
+            parts = ResponseParts(config.paragraph_separator)
             try:
                 async for event in session.stream_message(
                     str(message.get("content", ""))

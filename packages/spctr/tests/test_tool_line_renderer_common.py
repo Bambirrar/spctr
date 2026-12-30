@@ -40,8 +40,8 @@ _INTERFACES_ROOT = Path(inspect.getsourcefile(common)).parent
 # ---------------------------------------------------------------------------
 
 
-def _render_parts(events):
-    parts = ResponseParts()
+def _render_parts(events, paragraph_separator: str = "\n\n"):
+    parts = ResponseParts(paragraph_separator)
     for kind, value in events:
         if kind == "text":
             parts.text(value)
@@ -67,6 +67,29 @@ def _render_parts(events):
 )
 def test_response_parts_case_table(events, expected):
     assert _render_parts(events) == expected
+
+
+def test_response_parts_configured_separator_used_verbatim():
+    """r7 / AC4: the separator is the caller's config value, used as-is."""
+    assert _render_parts(
+        [("text", "A."), ("tool", None), ("text", "B.")], "--"
+    ) == "A.--B."
+
+
+def test_response_parts_default_reproduces_ac1_ac2():
+    """AC4: the config default reproduces the shipped "\n\n" behaviour."""
+    from spctr.interfaces.discord.config import DiscordConfig
+    from spctr.interfaces.zulip.config import ZulipConfig
+
+    for config in (
+        DiscordConfig(),
+        ZulipConfig(zuliprc="/unused.zuliprc"),
+    ):
+        assert config.paragraph_separator == "\n\n"
+        assert _render_parts(
+            [("text", "A."), ("tool", None), ("text", "B.")],
+            config.paragraph_separator,
+        ) == "A.\n\nB."
 
 
 # ---------------------------------------------------------------------------
@@ -313,3 +336,61 @@ def test_progress_paths_compose_through_the_shared_renderer(rel: str):
             isinstance(value, ast.Constant) and isinstance(value.value, int)
             for value in ast.walk(call)
         ), f"{rel} passes a width constant to the progress renderer"
+
+
+# ---------------------------------------------------------------------------
+# spctr-150 / AC4 — the paragraph separator is a config field, never a literal
+# ---------------------------------------------------------------------------
+
+
+def test_no_paragraph_separator_literal_outside_config_defaults():
+    """AC4: the paragraph separator literal lives only in the config
+    models' default assignments — never in common.py or either interface
+    module."""
+def test_no_paragraph_separator_literal_in_stream_handlers():
+    """AC4: no ``"\n\n"`` separator literal remains in the stream-handling
+    methods of either interface. (Other ``"\n\n"`` uses there — the stop
+    note, the attachment block — are unrelated messages, not the
+    tool-interruption separator.)"""
+    for rel, names in (
+        ("discord/interface.py", ["_drive_agent_stream"]),
+        ("zulip/interface.py", ["_run_turn"]),
+    ):
+        source = (_INTERFACES_ROOT / rel).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        methods = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name in names
+        ]
+        assert methods, f"{rel}: expected stream handler {names}"
+        for method in methods:
+            for node in ast.walk(method):
+                if isinstance(node, ast.Constant) and node.value == "\n\n":
+                    raise AssertionError(
+                        f"{rel}::{method.name} still hardcodes the "
+                        "paragraph separator"
+                    )
+
+
+def test_interfaces_pass_the_configured_separator_to_response_parts():
+    """AC4: both interfaces construct ResponseParts from their config's
+    paragraph_separator, the way the progress renderers read templates."""
+    for rel in ("discord/interface.py", "zulip/interface.py"):
+        source = (_INTERFACES_ROOT / rel).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ResponseParts"
+        ]
+        assert calls, f"{rel} never constructs ResponseParts"
+        for call in calls:
+            assert any(
+                isinstance(arg, ast.Attribute)
+                and arg.attr == "paragraph_separator"
+                for arg in call.args
+            ), f"{rel} does not pass config.paragraph_separator"

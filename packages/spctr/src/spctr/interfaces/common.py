@@ -23,12 +23,19 @@ class ResponseParts(list[str]):
     events only mark a pending break; the next text delta consumes it, so
     leading, trailing and consecutive tool events add nothing by themselves.
     Foreign-frame events must not be passed to either method.
+
+    The separator between the text before and after an interruption is the
+    caller's configured ``paragraph_separator`` (spctr-150): a user-facing
+    string is a YAML parameter, never a literal in this module. The
+    constructor takes it as a required argument so no default separator
+    literal can drift in here.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, paragraph_separator: str) -> None:
         super().__init__()
         self._tool_interrupted = False
         self._has_text = False
+        self._paragraph_separator = paragraph_separator
 
     def text(self, delta: str) -> None:
         if not delta:
@@ -36,7 +43,9 @@ class ResponseParts(list[str]):
         if self._tool_interrupted and self._has_text:
             previous = "".join(self).rstrip("\n")
             delta = delta.lstrip("\n")
-            self[:] = [previous + "\n\n" + delta]
+            self[:] = [
+                previous + self._paragraph_separator + delta
+            ]
         else:
             self.append(delta)
         self._has_text = True

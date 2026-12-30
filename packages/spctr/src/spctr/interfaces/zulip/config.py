@@ -106,6 +106,13 @@ class ZulipConfig(BaseModel):
             appends; ``{name}`` and ``{content}`` (newlines as ``|``).
         tool_result_error_line: Stream mode: the line a failed tool result
             appends; same placeholders as ``tool_result_ok_line``.
+        paragraph_separator: Stream mode (spctr-150): the text inserted
+            between the pieces an agent wrote around a tool call, so the
+            answer and the live progress render read as paragraphs instead
+            of one glued run. Existing line breaks at the join are folded
+            into it, so the pieces never carry more than one empty line.
+            ``"\\n\\n"`` — the default — is a blank line. Direct mode
+            ignores it.
         handoff_start_message: Stream mode: posted when a handoff takes over.
         handoff_end_message: Stream mode: posted when a handoff returns.
         stop_handoff_message: Stream mode: reply after stopping a handoff.
@@ -197,6 +204,8 @@ class ZulipConfig(BaseModel):
     tool_start_line: str = "▶ `{name}` - `{input}`"
     tool_result_ok_line: str = "✓ `{name}` - `{content}`"
     tool_result_error_line: str = "✖ `{name}` - `{content}`"
+    # spctr-150: text inserted where a tool call interrupted the reply.
+    paragraph_separator: str = "\n\n"
     handoff_start_message: str = "→ {agent} took over ({frame_id})"
     handoff_end_message: str = "← {agent}: {status} in {duration}"
     # spctr-44: replaces the placeholder text while a handoff runs.

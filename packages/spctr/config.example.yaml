@@ -266,6 +266,7 @@ pipeline:
 #   tool_start_line: "▶ `{name}` - `{input}`"
 #   tool_result_ok_line: "✓ `{name}` - `{content}`"     # newlines in {content} become |
 #   tool_result_error_line: "✖ `{name}` - `{content}`"
+#   paragraph_separator: "\n\n"             # spctr-150: text inserted where a tool call interrupted the reply
 #   handoff_start_message: "→ {agent} took over ({frame_id})"
 #   handoff_end_message: "← {agent}: {status} in {duration}"
 #   handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
@@ -304,6 +305,7 @@ pipeline:
 #   tool_start_line: "▶ `{name}` - `{input}`"
 #   tool_result_ok_line: "✓ `{name}` - `{content}`"     # newlines in {content} become |
 #   tool_result_error_line: "✖ `{name}` - `{content}`"
+#   paragraph_separator: "\n\n"             # spctr-150: text inserted where a tool call interrupted the reply
 #   thinking_message: "⏳ Thinking..."          # posted before the model call
 #   auto_thread: false      # open a thread per new conversation
 #   channel_areas:          # string channel ID -> area; "" = no area; else the channel name

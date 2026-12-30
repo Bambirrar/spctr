@@ -581,6 +581,7 @@ discord:
   tool_start_line: "▶ `{name}` - `{input}`"
   tool_result_ok_line: "✓ `{name}` - `{content}`"
   tool_result_error_line: "✖ `{name}` - `{content}`"
+  paragraph_separator: "\n\n"
   thinking_message: "⏳ Thinking..."
   auto_thread: false
   channel_areas: {}
@@ -603,6 +604,7 @@ discord:
 | `tool_start_line` | str | ``"▶ `{name}` - `{input}`"`` | The line a tool start appends to the in-progress message; `{name}` is the tool name and `{input}` its input |
 | `tool_result_ok_line` | str | ``"✓ `{name}` - `{content}`"`` | The line a successful tool result appends; `{content}` is the result with newlines shown as `\|` |
 | `tool_result_error_line` | str | ``"✖ `{name}` - `{content}`"`` | The line a failed tool result appends; same placeholders as `tool_result_ok_line` |
+| `paragraph_separator` | str | `"\n\n"` | The text inserted between the pieces an agent wrote around a tool call (spctr-150), so the answer and the in-progress message read as paragraphs instead of one glued run. Existing line breaks at the join are folded into it, so the pieces never carry more than one empty line. |
 | `thinking_message` | str | `"⏳ Thinking..."` | The placeholder sent to the channel when a turn starts, before the model call; the answer replaces it by edit, and the in-progress message shows it until streamed text arrives |
 | `auto_thread` | bool | `false` | Start a thread for each new conversation |
 | `channel_areas` | dict[str, str] | `{}` | Channel ID (as a **string**) to area name. Overrides the name derived from the channel. `""` means "this channel has no area". Keyed on the **parent** channel for threads |
@@ -722,6 +724,7 @@ zulip:
   tool_start_line: "▶ `{name}` - `{input}`"
   tool_result_ok_line: "✓ `{name}` - `{content}`"
   tool_result_error_line: "✖ `{name}` - `{content}`"
+  paragraph_separator: "\n\n"
   handoff_start_message: "→ {agent} took over ({frame_id})"
   handoff_end_message: "← {agent}: {status} in {duration}"
   handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
@@ -767,6 +770,7 @@ zulip:
 | `tool_start_line` | str | ``"▶ `{name}` - `{input}`"`` | Stream mode: the line a tool start appends; `{name}` is the tool name and `{input}` its input. Direct mode ignores it |
 | `tool_result_ok_line` | str | ``"✓ `{name}` - `{content}`"`` | Stream mode: the line a successful tool result appends; `{content}` is the result with newlines shown as `\|`. Direct mode ignores it |
 | `tool_result_error_line` | str | ``"✖ `{name}` - `{content}`"`` | Stream mode: the line a failed tool result appends; same placeholders as `tool_result_ok_line`. Direct mode ignores it |
+| `paragraph_separator` | str | `"\n\n"` | Stream mode (spctr-150): the text inserted between the pieces an agent wrote around a tool call, so the answer and the live progress render read as paragraphs instead of one glued run. Existing line breaks at the join are folded into it, so the pieces never carry more than one empty line. `"\n\n"` — the default — is a blank line. Direct mode ignores it |
 | `handoff_start_message` | str | `"→ {agent} took over ({frame_id})"` | Stream mode: posted in the topic when a handoff takes over; `{agent}` and `{frame_id}` are filled from the handoff event. Direct mode ignores it |
 | `handoff_end_message` | str | `"← {agent}: {status} in {duration}"` | Stream mode: posted in the topic when a handoff returns; `{agent}`, `{status}` and the rounded `{duration}` in minutes and seconds are filled from the handoff event. Direct mode ignores it |
 | `handoff_indicator_message` | str | `"⚙ {agent} running · {tool_count} · {elapsed}"` | Stream mode: while a handoff runs, the topic's progress placeholder shows this instead of the caller's own progress; `{agent}` is the running role, `{tool_count}` the forwarded foreign tool events so far, `{elapsed}` the rounded time since the handoff started in minutes and seconds. Reverts to the normal progress render when the handoff returns. Direct mode ignores it |

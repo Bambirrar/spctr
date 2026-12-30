@@ -1544,7 +1544,7 @@ class DiscordInterface:
         If error is not None, the thinking message was already updated
         with the error and no finalization should occur.
     """
-    response_parts = ResponseParts()
+    response_parts = ResponseParts(self.config.paragraph_separator)
     last_edit_time: float | None = None
     loop = asyncio.get_event_loop()
 
