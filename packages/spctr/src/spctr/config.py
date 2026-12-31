@@ -88,6 +88,21 @@ class ModelConfig(BaseModel):
     vision: bool = False
 
 
+class ImageReadConfig(BaseModel):
+    """Workspace image-reading limits and model-facing tool text."""
+
+    enabled: bool = True
+    max_bytes: int = Field(default=1_000_000, gt=0)
+    max_count: int = Field(default=4, gt=0)
+    tool_description: str = "Bring workspace image files into this turn as image content."
+    paths_description: str = "Absolute or workspace-relative image paths."
+    not_image_error: str = "Not an image: {path}"
+    missing_error: str = "No such image file: {path}"
+    paths_error: str = "Image paths must be a list of strings."
+    too_large_error: str = "Image too large: {path} is {size} bytes (byte cap: {max_bytes})"
+    too_many_error: str = "Too many images: count cap is {max_count}"
+
+
 class McpServerConfig(BaseModel):
     """Configuration for a single MCP server connection."""
     name: str
@@ -409,6 +424,7 @@ class AgentConfig(BaseModel):
     tool_limit_notice: str = Field(default="Tool iteration limit reached; stopping.")
     reminders: RemindersConfig = Field(default_factory=RemindersConfig)
     schedules: SchedulesConfig = Field(default_factory=SchedulesConfig)
+    image_read: ImageReadConfig = Field(default_factory=ImageReadConfig)
     resume: ResumeConfig = Field(default_factory=ResumeConfig)
 
 
