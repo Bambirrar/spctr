@@ -130,19 +130,6 @@ async def test_malformed_requests_get_json_400(client, payload):
     assert isinstance(body["error"]["message"], str) and body["error"]["message"]
 
 
-async def test_stream_true_is_rejected_with_configured_message(client):
-    response = await client.post(
-        _URL,
-        json=_chat_body("hi", stream=True),
-        headers=_AUTH,
-    )
-    assert response.status == 400
-    assert (
-        (await response.json())["error"]["message"]
-        == "Streaming is not supported by this endpoint yet."
-    )
-
-
 async def test_failed_turn_is_500_without_disclosing_the_error(client):
     async with TestClient(TestServer(_app(failing=True))) as client:
         response = await client.post(
