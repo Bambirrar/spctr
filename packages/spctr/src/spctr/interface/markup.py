@@ -33,3 +33,42 @@ def extract_companion_markup(text: str) -> tuple[str, list[tuple[str, str]]]:
 def strip_companion_markup(text: str) -> str:
     """The agent message with companion markup removed."""
     return extract_companion_markup(text)[0]
+
+
+def _split_before_partial_tag(buf: str) -> tuple[str, str]:
+    """Split ``buf`` into ``(emit, hold)`` so no partial tag is emitted.
+
+    A tag that has started but not closed (``[[`` with no ``]]`` after it,
+    or a trailing lone ``[`` that a later delta may complete to ``[[``) is
+    held back until the next ``feed`` or ``flush``.
+    """
+    start = buf.rfind("[[")
+    if start != -1 and "]]" not in buf[start:]:
+        return buf[:start], buf[start:]
+    if buf.endswith("["):
+        return buf[:-1], "["
+    return buf, ""
+
+
+class StreamingMarkupStripper:
+    """Strips companion markup from a delta stream (afterlife-55).
+
+    A tag may straddle delta boundaries; text is withheld only while it
+    could still become part of a tag and is released by ``flush`` at the
+    end of the turn. Tags are dropped: the SSE chunk protocol has no
+    side-channel field (dec-1384 is the non-streaming response's shape).
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        """The emit-able part of the next delta."""
+        buf = _TAG_RE.sub("", self._pending + text)
+        emit, self._pending = _split_before_partial_tag(buf)
+        return emit
+
+    def flush(self) -> str:
+        """Everything still held, at the end of the turn."""
+        tail, self._pending = _TAG_RE.sub("", self._pending), ""
+        return tail

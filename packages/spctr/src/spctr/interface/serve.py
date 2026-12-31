@@ -57,7 +57,11 @@ def main(argv: list[str] | None = None) -> None:
     app = create_app(serve_config, session_factory=factory, runner=runner)
     app.on_startup.append(_start)
     app.on_cleanup.append(_stop)
-    web.run_app(app, host=serve_config.host, port=serve_config.port)
+    # A streaming client that walks away must cancel the in-flight run
+    # server-side (afterlife-55, AC2) instead of leaving the handler
+    # writing into a dead socket.
+    web.run_app(app, host=serve_config.host, port=serve_config.port,
+                handler_cancellation=True)
 
 
 if __name__ == "__main__":  # pragma: no cover

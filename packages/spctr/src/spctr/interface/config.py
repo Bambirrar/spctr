@@ -45,8 +45,6 @@ class ServeConfig(BaseModel):
         missing_messages_error: 400 message for a body without ``messages``.
         no_user_message_error: 400 message when no user message carries
                non-empty text.
-        stream_unsupported_error: 400 message for ``"stream": true``
-               requests (SSE is afterlife-55).
         unauthorized_error: 401 message for a wrong or absent bearer token.
         turn_error: 500 message when the agent turn fails; the response
                never carries exception detail.
@@ -61,9 +59,6 @@ class ServeConfig(BaseModel):
     invalid_json_error: str = "Request body is not valid JSON."
     missing_messages_error: str = "Request body must include a 'messages' array."
     no_user_message_error: str = "Request must include a non-empty user message."
-    stream_unsupported_error: str = (
-        "Streaming is not supported by this endpoint yet."
-    )
     unauthorized_error: str = "Invalid or missing API key."
     turn_error: str = "The agent failed to complete this turn."
 

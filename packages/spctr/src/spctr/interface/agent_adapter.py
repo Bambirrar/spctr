@@ -8,16 +8,23 @@ always real code.
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
 from spctr.agent import Agent
 from spctr.config import SpctrConfig
+from spctr.events import AgentEvent
 
 
 class TurnRunner(Protocol):
     """Drives one full agent turn on a session."""
 
     async def run_turn(self, session: Any, user_text: str) -> str: ...
+
+    def stream_turn(
+        self, session: Any, user_text: str
+    ) -> AsyncIterator[AgentEvent]:
+        """Stream the turn's events (afterlife-55)."""
 
 
 class RuntimeTurnRunner:
@@ -26,6 +33,14 @@ class RuntimeTurnRunner:
     async def run_turn(self, session: Any, user_text: str) -> str:
         result = await session.handle_user_message(user_text)
         return result.text
+
+    def stream_turn(
+        self, session: Any, user_text: str
+    ) -> AsyncIterator[AgentEvent]:
+        # Delegated directly (no wrapper generator) so a cancelled handler
+        # task delivers GeneratorExit straight into the session's stream
+        # generator, whose own cleanup cancels the in-flight turn.
+        return session.stream_message(user_text)
 
 
 class RuntimeSessionFactory:
