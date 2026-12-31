@@ -23,8 +23,8 @@ class EditTool:
 
     name = "edit"
     description = (
-        "Replace an exact substring in a file. Requires a unique match unless "
-        "replace_all is set, in which case all occurrences are replaced."
+        "Change an existing file in place by replacing an exact substring "
+        "with new text. The match must be unique unless replace_all is set."
     )
     input_schema = {
         "type": "object",

@@ -59,6 +59,12 @@ class DiscordConfig(BaseModel):
                              ``|``) are filled in.
         tool_result_error_line: The line a failed tool result appends; the
                                 same placeholders as ``tool_result_ok_line``.
+        paragraph_separator: (spctr-150) The text inserted between the
+                             pieces an agent wrote around a tool call, so
+                             the answer and the in-progress message read as
+                             paragraphs instead of one glued run. Existing
+                             line breaks at the join are folded into it.
+                             Defaults to a blank line ("\\n\\n").
         thinking_message: The placeholder sent to the channel when a turn
                           starts, before the model call; the answer replaces
                           it by edit, and it is what the in-progress message
@@ -97,6 +103,8 @@ class DiscordConfig(BaseModel):
     tool_start_line: str = "▶ `{name}` - `{input}`"
     tool_result_ok_line: str = "✓ `{name}` - `{content}`"
     tool_result_error_line: str = "✖ `{name}` - `{content}`"
+    # spctr-150: text inserted where a tool call interrupted the reply.
+    paragraph_separator: str = "\n\n"
     thinking_message: str = "⏳ Thinking..."
     auto_thread: bool = False
     channel_areas: dict[str, str] = Field(

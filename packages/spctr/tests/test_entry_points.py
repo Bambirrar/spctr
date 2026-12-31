@@ -41,10 +41,13 @@ def test_ac4_r1_every_spctr_entry_point_loads_from_spctr_modules() -> None:
 
 def test_console_script_is_spctr_only() -> None:
     """FR3/dec-280: the console script is ``spctr``; no ``sr2-spectre``
-    alias remains."""
+    alias remains. afterlife-54 adds ``spctr-serve`` — the OpenAI-compatible
+    endpoint entry point — alongside it."""
     console = [
         ep for ep in _spctr_entry_points() if ep.group == "console_scripts"
     ]
     names = {ep.name for ep in console}
-    assert names == {"spctr"}, f"console scripts: {sorted(names)}"
-    assert console[0].value == "spctr.cli:main"
+    assert names == {"spctr", "spctr-serve"}, f"console scripts: {sorted(names)}"
+    by_name = {ep.name: ep for ep in console}
+    assert by_name["spctr"].value == "spctr.cli:main"
+    assert by_name["spctr-serve"].value == "spctr.interface.serve:main"

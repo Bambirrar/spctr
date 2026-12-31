@@ -88,6 +88,21 @@ class ModelConfig(BaseModel):
     vision: bool = False
 
 
+class ImageReadConfig(BaseModel):
+    """Workspace image-reading limits and model-facing tool text."""
+
+    enabled: bool = True
+    max_bytes: int = Field(default=1_000_000, gt=0)
+    max_count: int = Field(default=4, gt=0)
+    tool_description: str = "Bring workspace image files into this turn as image content."
+    paths_description: str = "Absolute or workspace-relative image paths."
+    not_image_error: str = "Not an image: {path}"
+    missing_error: str = "No such image file: {path}"
+    paths_error: str = "Image paths must be a list of strings."
+    too_large_error: str = "Image too large: {path} is {size} bytes (byte cap: {max_bytes})"
+    too_many_error: str = "Too many images: count cap is {max_count}"
+
+
 class McpServerConfig(BaseModel):
     """Configuration for a single MCP server connection."""
     name: str
@@ -195,6 +210,7 @@ class ScheduleTextsConfig(BaseModel):
         cancelled_message           {id}
         executed_message            {id}
         invalid_file_notice         {filename} {reason}
+        failure_notice_format       {id} {label} {error} {store}
     """
 
     # --- Tool schema (model-facing) --------------------------------------
@@ -226,6 +242,13 @@ class ScheduleTextsConfig(BaseModel):
     executed_message: str = "Schedule {id} executed. Next run remains as scheduled."
     invalid_file_notice: str = (
         "⚠️ Schedule file {filename} is invalid and will not run: {reason}"
+    )
+    # FR 53: failure-notice template. ``{label}`` renders as `` (label)``
+    # when the schedule has one and ``""`` otherwise; ``{error}`` is the
+    # one-line error summary capped at 200 characters; ``{store}`` is the
+    # resolved schedule-store directory.
+    failure_notice_format: str = (
+        "⚠️ Schedule {id}{label} failed: {error} (store: {store})"
     )
 
     # --- Errors and refusals ----------------------------------------------
@@ -283,6 +306,12 @@ class SchedulesConfig(BaseModel):
             invalid-file notice when the file carries no usable
             destination (platform-native channel ID); empty means log
             only.
+        on_failure: Default failure-notice policy for schedules without
+            their own ``on_failure`` file key — ``notify`` (default) or
+            ``silent``.
+        failure_notice_cooldown_seconds: Per-schedule cooldown for the
+            failure notice; a repeated failure with the same error line
+            inside the cooldown is suppressed (0 disables it).
         texts: Every model-/user-facing string of the ``schedule`` tool
             (spc-1097, YAML-parameter mandate); defaults are the
             spec-pinned strings. See :class:`ScheduleTextsConfig`.
@@ -296,7 +325,18 @@ class SchedulesConfig(BaseModel):
     agent_timeout_seconds: float = Field(default=600.0, gt=0)
     zulip_topic: str = "schedules"
     invalid_notice_channel_id: str = ""
+    on_failure: str = "notify"
+    failure_notice_cooldown_seconds: float = Field(default=3600.0, ge=0)
     texts: ScheduleTextsConfig = Field(default_factory=ScheduleTextsConfig)
+
+    @field_validator("on_failure")
+    @classmethod
+    def _on_failure_is_known(cls, value: str) -> str:
+        # FR 54: an unknown engine-level policy fails config load rather
+        # than being coerced; the per-file FR40 validation is unchanged.
+        if value not in ("notify", "silent"):
+            raise ValueError(f"unknown on_failure {value!r}")
+        return value
 
     def resolved_store_path(self, agent_name: str) -> str:
         """Store path with ``{agent}`` substituted, then expanded."""
@@ -384,6 +424,7 @@ class AgentConfig(BaseModel):
     tool_limit_notice: str = Field(default="Tool iteration limit reached; stopping.")
     reminders: RemindersConfig = Field(default_factory=RemindersConfig)
     schedules: SchedulesConfig = Field(default_factory=SchedulesConfig)
+    image_read: ImageReadConfig = Field(default_factory=ImageReadConfig)
     resume: ResumeConfig = Field(default_factory=ResumeConfig)
 
 

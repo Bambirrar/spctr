@@ -114,6 +114,7 @@ from spctr.events import (
     AgentToolStart,
 )
 from spctr.interfaces.common import (
+    ResponseParts,
     chunk_message,
     render_progress_message,
     render_tool_line,
@@ -1941,7 +1942,7 @@ class ZulipInterface:
             # working reply; the record lets a later startup mark it died
             # if this process exits before the finally below runs.
             self._crash_record_turn(placeholder_id, topic)
-            parts: list[str] = []
+            parts = ResponseParts(config.paragraph_separator)
             try:
                 async for event in session.stream_message(
                     str(message.get("content", ""))
@@ -1972,11 +1973,13 @@ class ZulipInterface:
                             progress.handoff_tool_event()
                         continue
                     elif isinstance(event, AgentTextDelta):
-                        parts.append(event.text)
+                        parts.text(event.text)
                         progress.text("".join(parts))
                     elif isinstance(event, AgentToolStart):
+                        parts.tool_call()
                         progress.tool_start(event)
                     elif isinstance(event, AgentToolResult):
+                        parts.tool_call()
                         progress.tool_result(event)
             except Exception as exc:
                 logger.error("Zulip model turn failed: %s", exc)

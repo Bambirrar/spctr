@@ -33,7 +33,11 @@ import aiohttp
 
 from spctr.core import RunContext, RunMode
 from spctr.events import AgentTextDelta, AgentToolResult, AgentToolStart
-from spctr.interfaces.common import render_progress_message, render_tool_line
+from spctr.interfaces.common import (
+  ResponseParts,
+  render_progress_message,
+  render_tool_line,
+)
 from spctr.interfaces.discord.adapter import DiscordBotAdapter
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.config_source import (
@@ -1540,14 +1544,17 @@ class DiscordInterface:
         If error is not None, the thinking message was already updated
         with the error and no finalization should occur.
     """
-    response_parts: list[str] = []
+    response_parts = ResponseParts(self.config.paragraph_separator)
     last_edit_time: float | None = None
     loop = asyncio.get_event_loop()
 
     try:
       async for event in session.stream_message(content, images):
+        if event.frame_id is not None:
+          # A handed-off agent's events never interrupt the caller's text.
+          continue
         if isinstance(event, AgentTextDelta):
-          response_parts.append(event.text)
+          response_parts.text(event.text)
           self._maybe_edit_stream(
             channel_id,
             thinking_id,
@@ -1558,9 +1565,11 @@ class DiscordInterface:
           last_edit_time = loop.time()
 
         elif isinstance(event, AgentToolStart):
+          response_parts.tool_call()
           await self._render_tool_start(event, channel_id)
 
         elif isinstance(event, AgentToolResult):
+          response_parts.tool_call()
           await self._render_tool_result(event, channel_id)
 
         # AgentDone is handled after the loop

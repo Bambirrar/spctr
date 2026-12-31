@@ -97,9 +97,9 @@ class CodeExecTool:
 
     name = "code_exec"
     description = (
-        "Execute a Python code snippet in a separate, short-lived interpreter "
-        "with a scrubbed environment. Returns stdout, stderr, return_value, "
-        "and execution status."
+        "Run a short Python snippet in a fresh interpreter with a scrubbed "
+        "environment and get its stdout, stderr and return value. Use for "
+        "calculations or quick scripted checks."
     )
     input_schema = {
         "type": "object",

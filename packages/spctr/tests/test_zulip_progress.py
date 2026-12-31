@@ -288,7 +288,7 @@ async def test_AC10_b_interval_zero_disables_text_edits_only(monkeypatch):
         edit_stream_interval=0.0,
     )
     tool_render = f"{LS_START_LINE}\n\nx..."
-    assert _patches(log) == [tool_render, "xy"]
+    assert _patches(log) == [tool_render, "x\n\ny"]
 
 
 async def test_AC10_c_progress_keeps_tail_within_max_length(monkeypatch):
@@ -350,3 +350,87 @@ async def test_AC10_e_tool_lines_then_blank_line_then_text(monkeypatch):
         f"{LS_START_LINE}\n\nhi...",
         "hi",
     ]
+
+
+# ---------------------------------------------------------------------------
+# spctr-150 — a tool interruption separates paragraphs (r1-r6)
+# ---------------------------------------------------------------------------
+
+
+async def test_spctr150_r1_tool_interruption_separates_final_and_progress(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A.")), (0.0, _start()), (0.0, _delta("B."))],
+    )
+    assert _patches(log) == [
+        "A....",
+        f"{LS_START_LINE}\n\nA....",
+        "A.\n\nB.",
+    ]
+
+
+async def test_spctr150_r2_existing_newlines_make_exactly_one_empty_line(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A.\n")), (0.0, _start()), (0.0, _delta("\nB."))],
+        edit_stream_interval=0.0,
+    )
+    assert _patches(log)[-1] == "A.\n\nB."
+
+
+async def test_spctr150_r3_many_deltas_without_tools_stay_byte_identical(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A")), (0.0, _delta("B")), (0.0, _delta("C"))],
+    )
+    assert _patches(log)[-1] == "ABC"
+
+
+async def test_spctr150_r4_consecutive_tool_calls_add_only_one_break(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A.")), (0.0, _start()),
+         (0.0, _result()), (0.0, _start()), (0.0, _delta("B."))],
+    )
+    assert _patches(log)[-1] == "A.\n\nB."
+
+
+async def test_spctr150_r5_leading_and_trailing_tool_calls_add_no_break(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _start()), (0.0, _delta("A.")), (0.0, _start())],
+    )
+    assert _patches(log)[-1] == "A."
+
+
+async def test_spctr150_r6_foreign_tool_events_add_no_break(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A")),
+         (0.0, AgentToolStart(name="read", frame_id="foreign")),
+         (0.0, _delta(" and B"))],
+    )
+    assert _patches(log)[-1] == "A and B"
+
+
+async def test_spctr150_r7_configured_separator_used_verbatim(monkeypatch):
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A.")), (0.0, _start()), (0.0, _delta("B."))],
+        paragraph_separator="--",
+    )
+    assert _patches(log)[-1] == "A.--B."
+
+
+async def test_spctr150_r8_progress_body_after_interruption(monkeypatch):
+    """AC5: the live progress message itself reads "A.\n\nB." after
+    text, tool call, text — not only the final answer edit. The clock
+    advances past the edit interval so the post-interruption text render
+    is dispatched as a live progress edit."""
+    log = await _drive(
+        monkeypatch,
+        [(0.0, _delta("A.")), (0.0, _start()), (2.0, _delta("B."))],
+    )
+    patches = _patches(log)
+    assert patches[-2] == f"{LS_START_LINE}\n\nA.\n\nB...."
+    assert patches[-1] == "A.\n\nB."

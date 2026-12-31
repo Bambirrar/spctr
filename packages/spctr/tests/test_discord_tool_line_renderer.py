@@ -352,3 +352,123 @@ async def test_message_length_limit_applies_to_progress():
         assert len(content) == 60
     tail = ("{pattern': 'test'}`\n\n" + text + "...")
     assert progress[0] == marker + tail[-(60 - len(marker)):]
+
+
+# ---------------------------------------------------------------------------
+# spctr-150 — tool interruptions separate paragraphs (r1-r6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r1_tool_interruption_separates_final_and_progress():
+    _, _, edits = await _drive(
+        [
+            AgentTextDelta(text="A."),
+            AgentToolStart(tool_id="t1", name="grep", input={"pattern": "test"}),
+            AgentTextDelta(text="B."),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0),
+        progress_after=3,
+    )
+    assert f"{GREP_START}\n\nA.\n\nB...." in edits
+    assert edits[-1] == "A.\n\nB."
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r3_many_deltas_without_tools_stay_byte_identical():
+    _, _, edits = await _drive(
+        [AgentTextDelta(text="A"), AgentTextDelta(text="B"),
+         AgentTextDelta(text="C"), AgentDone()],
+        DiscordConfig(edit_stream_interval=0.0),
+    )
+    assert edits[-1] == "ABC"
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r6_foreign_tool_events_add_no_break():
+    _, _, edits = await _drive(
+        [
+            AgentTextDelta(text="A"),
+            AgentToolStart(tool_id="t1", name="read", input={}, frame_id="foreign"),
+            AgentTextDelta(text=" and B"),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0),
+    )
+    assert edits[-1] == "A and B"
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r2_existing_newlines_make_exactly_one_empty_line():
+    _, _, edits = await _drive(
+        [
+            AgentTextDelta(text="A.\n"),
+            AgentToolStart(tool_id="t1", name="grep", input={"pattern": "test"}),
+            AgentTextDelta(text="\nB."),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0),
+    )
+    assert edits[-1] == "A.\n\nB."
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r4_consecutive_tool_calls_add_only_one_break():
+    _, _, edits = await _drive(
+        [
+            AgentTextDelta(text="A."),
+            AgentToolStart(tool_id="t1", name="grep", input={}),
+            AgentToolResult(tool_id="t1", name="grep", content="ok"),
+            AgentToolStart(tool_id="t2", name="grep", input={}),
+            AgentTextDelta(text="B."),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0),
+    )
+    assert edits[-1] == "A.\n\nB."
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r5_leading_and_trailing_tool_calls_add_no_break():
+    _, _, edits = await _drive(
+        [
+            AgentToolStart(tool_id="t1", name="grep", input={}),
+            AgentTextDelta(text="A."),
+            AgentToolStart(tool_id="t2", name="grep", input={}),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0),
+    )
+    assert edits[-1] == "A."
+
+
+@pytest.mark.asyncio
+async def test_spctr150_r7_configured_separator_used_verbatim():
+    _, _, edits = await _drive(
+        [
+            AgentTextDelta(text="A."),
+            AgentToolStart(tool_id="t1", name="grep", input={"pattern": "test"}),
+            AgentTextDelta(text="B."),
+            AgentDone(),
+        ],
+        DiscordConfig(edit_stream_interval=0.0, paragraph_separator="--"),
+        progress_after=3,
+    )
+    assert edits[-1] == "A.--B."
+    assert f"{GREP_START}\n\nA.--B...." in edits
+
+
+# ---------------------------------------------------------------------------
+# spctr-150 / AC4 — paragraph_separator is a declared, documented YAML field
+# ---------------------------------------------------------------------------
+
+
+def test_paragraph_separator_field_default_and_yaml_plumbing():
+    """AC4: paragraph_separator is a DiscordConfig field, default "\n\n",
+    settable through YAML like the other interface texts."""
+    assert DiscordConfig().paragraph_separator == "\n\n"
+    config = DiscordConfig.model_validate(
+        yaml.safe_load('paragraph_separator: "--"')
+    )
+    assert config.paragraph_separator == "--"

@@ -44,6 +44,32 @@ SR2 restores the conversation for each session ID from the provenance store, inc
 
 Zulip restores each topic under the original per-agent ID. When that ID has no archive entries, it imports the platform backlog. The REPL and TUI `/load` commands import a transcript into a fresh conversation through `SR2.import_history`. REPL takeover switches to an existing session ID.
 
+### `agent.image_read`
+
+Workspace image reading for vision models (spctr-65). When `enabled` is true
+and the active `ModelConfig.vision` is true, the Runtime registers `image_read`
+and adds the `image_injection` transformer to the messages layer holding the
+`session` resolver. Non-vision agents are not offered the tool schema. The tool
+accepts `paths: list[str]`, enforces the workspace floor, and returns image
+content as `image_url` parts in the next model request and later turns.
+
+| Field | Default | Behavior |
+|-------|---------|----------|
+| `agent.image_read.enabled` | `true` | Master switch for the tool and transformer; also requires active-model vision |
+| `agent.image_read.max_bytes` | `1000000` | Maximum bytes in one image; larger files produce a tool error naming the byte cap |
+| `agent.image_read.max_count` | `4` | Maximum paths in one call; larger calls produce a tool error naming the count cap |
+| `agent.image_read.tool_description` | `Bring workspace image files into this turn as image content.` | Advertised tool description |
+| `agent.image_read.paths_description` | `Absolute or workspace-relative image paths.` | Advertised `paths` schema description |
+| `agent.image_read.not_image_error` | `Not an image: {path}` | Tool error for non-image content |
+| `agent.image_read.missing_error` | `No such image file: {path}` | Tool error for a missing file |
+| `agent.image_read.paths_error` | `Image paths must be a list of strings.` | Tool error for malformed input |
+| `agent.image_read.too_large_error` | `Image too large: {path} is {size} bytes (byte cap: {max_bytes})` | Tool error for an oversized file |
+| `agent.image_read.too_many_error` | `Too many images: count cap is {max_count}` | Tool error for too many paths |
+
+To use a different transformer subscription or execution limit, declare
+`image_injection` explicitly under `pipeline.layers[].transformers`; its
+`config` accepts `max_bytes`, `max_count`, `enabled`, and `workspace_root`.
+
 ### Resuming a Zulip topic from the REPL
 
 A Zulip topic is archived under a session key of the form
@@ -116,7 +142,7 @@ Built-in tools to register. Each entry:
 | `file_read` | `spctr.tools.builtins.file_read.FileReadTool` | `max_bytes` (int, default: 1000000) |
 | `file_write` | `spctr.tools.builtins.file_write.FileWriteTool` | none |
 | `edit` | `spctr.tools.builtins.edit.EditTool` | none |
-| `grep` | `spctr.tools.builtins.grep.GrepTool` | `max_line_length` (int, default: 500), `max_matches` (int, default: 100), `ignore_dirs` (set[str], optional, merged with built-in defaults) |
+| `grep` | `spctr.tools.builtins.grep.GrepTool` | `max_line_length` (int, default: 500), `max_matches` (int, default: 100), `max_file_bytes` (int, default: 20000000; a larger file is skipped and named in the result), `max_seconds` (float, default: 120; a longer search stops with partial results and says so), `ignore_dirs` (set[str], optional, merged with built-in defaults) |
 | `glob` | `spctr.tools.builtins.glob.GlobTool` | `max_results` (int, default: 1000) |
 | `web_search` | `spctr.tools.builtins.web_search.WebSearchTool` | `base_url` (str, required — SearXNG URL), `max_results` (int, default: 5) |
 | `code_exec` | `spctr.tools.builtins.code_exec.CodeExecTool` | `timeout` (int, default: 10) |
@@ -604,6 +630,7 @@ discord:
   tool_start_line: "▶ `{name}` - `{input}`"
   tool_result_ok_line: "✓ `{name}` - `{content}`"
   tool_result_error_line: "✖ `{name}` - `{content}`"
+  paragraph_separator: "\n\n"
   thinking_message: "⏳ Thinking..."
   auto_thread: false
   channel_areas: {}
@@ -626,6 +653,7 @@ discord:
 | `tool_start_line` | str | ``"▶ `{name}` - `{input}`"`` | The line a tool start appends to the in-progress message; `{name}` is the tool name and `{input}` its input |
 | `tool_result_ok_line` | str | ``"✓ `{name}` - `{content}`"`` | The line a successful tool result appends; `{content}` is the result with newlines shown as `\|` |
 | `tool_result_error_line` | str | ``"✖ `{name}` - `{content}`"`` | The line a failed tool result appends; same placeholders as `tool_result_ok_line` |
+| `paragraph_separator` | str | `"\n\n"` | The text inserted between the pieces an agent wrote around a tool call (spctr-150), so the answer and the in-progress message read as paragraphs instead of one glued run. Existing line breaks at the join are folded into it, so the pieces never carry more than one empty line. |
 | `thinking_message` | str | `"⏳ Thinking..."` | The placeholder sent to the channel when a turn starts, before the model call; the answer replaces it by edit, and the in-progress message shows it until streamed text arrives |
 | `auto_thread` | bool | `false` | Start a thread for each new conversation |
 | `channel_areas` | dict[str, str] | `{}` | Channel ID (as a **string**) to area name. Overrides the name derived from the channel. `""` means "this channel has no area". Keyed on the **parent** channel for threads |
@@ -745,6 +773,7 @@ zulip:
   tool_start_line: "▶ `{name}` - `{input}`"
   tool_result_ok_line: "✓ `{name}` - `{content}`"
   tool_result_error_line: "✖ `{name}` - `{content}`"
+  paragraph_separator: "\n\n"
   handoff_start_message: "→ {agent} took over ({frame_id})"
   handoff_end_message: "← {agent}: {status} in {duration}"
   handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
@@ -790,6 +819,7 @@ zulip:
 | `tool_start_line` | str | ``"▶ `{name}` - `{input}`"`` | Stream mode: the line a tool start appends; `{name}` is the tool name and `{input}` its input. Direct mode ignores it |
 | `tool_result_ok_line` | str | ``"✓ `{name}` - `{content}`"`` | Stream mode: the line a successful tool result appends; `{content}` is the result with newlines shown as `\|`. Direct mode ignores it |
 | `tool_result_error_line` | str | ``"✖ `{name}` - `{content}`"`` | Stream mode: the line a failed tool result appends; same placeholders as `tool_result_ok_line`. Direct mode ignores it |
+| `paragraph_separator` | str | `"\n\n"` | Stream mode (spctr-150): the text inserted between the pieces an agent wrote around a tool call, so the answer and the live progress render read as paragraphs instead of one glued run. Existing line breaks at the join are folded into it, so the pieces never carry more than one empty line. `"\n\n"` — the default — is a blank line. Direct mode ignores it |
 | `handoff_start_message` | str | `"→ {agent} took over ({frame_id})"` | Stream mode: posted in the topic when a handoff takes over; `{agent}` and `{frame_id}` are filled from the handoff event. Direct mode ignores it |
 | `handoff_end_message` | str | `"← {agent}: {status} in {duration}"` | Stream mode: posted in the topic when a handoff returns; `{agent}`, `{status}` and the rounded `{duration}` in minutes and seconds are filled from the handoff event. Direct mode ignores it |
 | `handoff_indicator_message` | str | `"⚙ {agent} running · {tool_count} · {elapsed}"` | Stream mode: while a handoff runs, the topic's progress placeholder shows this instead of the caller's own progress; `{agent}` is the running role, `{tool_count}` the forwarded foreign tool events so far, `{elapsed}` the rounded time since the handoff started in minutes and seconds. Reverts to the normal progress render when the handoff returns. Direct mode ignores it |
@@ -983,6 +1013,8 @@ agent:
     agent_timeout_seconds: 600.0
     zulip_topic: schedules       # default
     # invalid_notice_channel_id: ""   # fallback channel for invalid-file notices (empty: log only)
+    # on_failure: notify               # default failure policy: notify|silent
+    # failure_notice_cooldown_seconds: 3600.0  # per-schedule cooldown (0 = off)
     # store_path: ~/.sr2/state/{agent}/schedules/   # default (directory)
 ```
 
@@ -997,7 +1029,17 @@ when the request names none, and the topic a Zulip schedule file without a
 `topic` key posts to (FR47). `invalid_notice_channel_id` is the fallback
 channel a schedule-invalid notice posts to when the file's own
 frontmatter has no usable destination; empty (the default) means the
-engine logs the invalid file at ERROR without posting.
+engine logs the invalid file at ERROR without posting. `on_failure` is
+the default failure-notice policy for schedules whose file carries no
+`on_failure` key: `notify` (the default) posts a failure notice,
+`silent` records the failure and logs a WARNING but posts nothing. An
+explicit file-level `on_failure: notify` posts even when the engine-level
+policy is `silent`; an explicit `on_failure: silent` always suppresses.
+`failure_notice_cooldown_seconds` is the per-schedule cooldown for the
+failure notice: a repeated failure carrying the same one-line error
+inside the cooldown is suppressed; 0 disables the cooldown. The
+cooldown ledger lives in engine memory only, never in the schedule
+file.
 
 ### Tool texts (`agent.schedules.texts`)
 
@@ -1029,6 +1071,7 @@ Template fields and their placeholders:
 | `destination_topic_format` | `{channel}`, `{topic}` (Zulip rows with a topic) |
 | `cancelled_message`, `executed_message` | `{id}` |
 | `invalid_file_notice` | `{filename}`, `{reason}` |
+| `failure_notice_format` | `{id}`, `{label}` (` (label)` when set, else empty), `{error}` (one-line, capped at 200), `{store}` (resolved store directory) |
 | `unknown_action_error` | `{action}` |
 | `invalid_cron_error` | `{reason}` (parser message) |
 | `unknown_payload_type_error` | `{type}` |
@@ -1072,8 +1115,13 @@ rows default to `run_late`) advances past now without firing.
 Runs a shell command with captured stdout/stderr to a log file under
 `~/.sr2/logs/schedules/<agent>/<YYYY-MM-DD>/`. Exit 0 posts nothing.
 Non-zero exit or timeout posts one `⚠️` line to the destination channel
-with the first stderr line (capped at 200 characters) or the timeout note.
-The schedule stays active.
+with the first stderr line (capped at 200 characters) or the timeout
+note, formatted via `texts.failure_notice_format`. The schedule stays
+active. A schedule file with `on_failure: silent` records the failure
+and logs a WARNING but posts nothing; the engine-level `on_failure`
+default applies when the file has no key. Repeated failures with the
+same error line within `failure_notice_cooldown_seconds` are
+suppressed (a changed reason posts immediately).
 
 ### Agent payload
 
@@ -1084,9 +1132,16 @@ result to the destination channel.
 
 - **Status `done`:** posts the envelope's `message` field verbatim, split
   into chunks of at most 2000 characters (breaking at the last newline at
-  or before the limit). An empty message posts nothing.
+  or before the limit). An empty message posts nothing. The optional
+  `post_from: "<text>"` frontmatter key instead posts from the first line
+  that starts with `<text>`; the cut happens before the 2000-character
+  split. If no line starts with it, the whole message is posted and one
+  warning names the schedule. An absent or empty `post_from` leaves the
+  message unchanged. The value must be a string.
 - **Any other status** (`failed`, `needs-input`, `escalation`, `timeout`,
-  `error`): posts one `⚠️` line naming the status. The schedule stays active.
+  `error`): posts one `⚠️` line naming the status, formatted via
+  `texts.failure_notice_format`. The schedule stays active. The
+  `on_failure` policy and cooldown apply as for command payloads.
 
 The `agent` field defaults to the creating agent. The `instruction` field is required. Prompt and envelope are logged under `~/.sr2/logs/schedules/<agent>/<YYYY-MM-DD>/`.
 
@@ -1195,6 +1250,7 @@ not just the agent file.
 | `agent.skills`, `agent.skills_dirs` | Skill registry rebuilt. Also rebuilt when the skill *files* inside `agent.skills_dirs` change on disk — adding, editing, or removing a skill needs no config edit at all; it is picked up on the next message (spc-110). |
 | `agent.tool_result_max_bytes` | New truncation limit |
 | `agent.tool_limit_notice` | New notice text when the tool loop reaches its iteration limit |
+| `agent.image_read` | Image tool registration and transformer limits; a vision-model switch also rebuilds sessions on their next turn |
 | `discord.*` except `token` | Channel filters, threading, streaming, embeds |
 | `zulip.channels`, `zulip.users`, `zulip.mention_only`, `zulip.topic_owner_routing`, `zulip.channel_areas` | Which channels and users are admitted, whether a new topic needs a mention, whether one owner bot answers per topic, and the area each channel routes to, from the next message |
 
